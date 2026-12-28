@@ -33,6 +33,8 @@ from backend.app.core.auth import (
     hash_password,
     verify_password,
     create_access_token,
+    set_auth_cookie,
+    clear_auth_cookie,
     get_current_user,
     require_authenticated_user,
     require_role,
@@ -597,7 +599,10 @@ def verify_turnover_checklist_api(
 # -------------------------------------------------------------
 
 @router.get("/approvals")
-def list_approvals(db: Session = Depends(get_db)) -> List[dict[str, Any]]:
+def list_approvals(
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> List[dict[str, Any]]:
     """List approval requests requiring property manager action."""
     approvals = db.query(ApprovalRequest).order_by(desc(ApprovalRequest.created_at)).all()
     return [
@@ -627,6 +632,7 @@ class ApprovalReviewRequest(BaseModel):
 def review_approval(
     approval_id: str,
     payload: ApprovalReviewRequest,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Approve or reject a sensitive or high-cost agent task."""
@@ -744,32 +750,92 @@ def simulate_high_cost_approval(
 # 7. Multi-Agent Workflows & Audit Timeline
 # -------------------------------------------------------------
 
+def _build_workflow_lifecycle(wf: WorkflowExecution) -> List[dict[str, Any]]:
+    """Derive transparent orchestration lifecycle stages from real workflow and task records."""
+    tasks = sorted(wf.tasks, key=lambda t: (t.execution_order, t.created_at))
+    has_tasks = len(tasks) > 0
+    has_parallel = any(t.is_parallel for t in tasks)
+    has_running = any(t.status in ("running", "in_progress", "pending") for t in tasks)
+    has_failed = any(t.status == "failed" for t in tasks) or wf.status == "failed"
+    has_approval = wf.status == "needs_approval" or any(a.status == "pending" for a in (wf.approvals or []))
+    facilitator_ran = any(t.receiver_agent == "facilitator" for t in tasks)
+    completed = wf.status == "completed"
+
+    return [
+        {"key": "received", "label": "Request Received", "status": "completed"},
+        {"key": "decomposed", "label": "Task Decomposed & Assigned", "status": "completed" if has_tasks else ("failed" if has_failed else "pending")},
+        {"key": "parallel_exec", "label": "Agent Execution" + (" (Parallel + Sequential)" if has_parallel else ""), "status": "failed" if has_failed else ("running" if has_running else ("completed" if has_tasks else "pending"))},
+        {"key": "verification", "label": "Facilitator Verification", "status": "completed" if facilitator_ran else ("pending" if not has_failed else "skipped")},
+        {"key": "approval_gate", "label": "Human Approval Gate", "status": "waiting" if has_approval else ("completed" if (wf.approvals and all(a.status == "approved" for a in wf.approvals)) else "skipped")},
+        {"key": "delivered", "label": "Outcome Delivered", "status": "completed" if completed else ("failed" if has_failed else ("waiting" if has_approval else "running"))},
+    ]
+
+
 @router.get("/workflows")
-def list_workflows(limit: int = 20, db: Session = Depends(get_db)) -> List[dict[str, Any]]:
+def list_workflows(
+    limit: int = 20,
+    current_user: User = Depends(require_authenticated_user),
+    db: Session = Depends(get_db),
+) -> List[dict[str, Any]]:
     """List orchestrated multi-agent workflows with task timeline."""
-    wfs = db.query(WorkflowExecution).order_by(desc(WorkflowExecution.created_at)).limit(limit).all()
+    query = db.query(WorkflowExecution).options(
+        selectinload(WorkflowExecution.tasks),
+        selectinload(WorkflowExecution.approvals),
+    )
+    if current_user.role == "tenant":
+        # Tenants only see workflows they initiated or that reference their email/tenant record
+        tenant = db.query(Tenant).filter(Tenant.email == current_user.email.strip().lower(), Tenant.is_deleted == False).first()
+        wfs = query.order_by(desc(WorkflowExecution.created_at)).limit(limit * 3).all()
+        filtered = []
+        for wf in wfs:
+            payload = wf.input_payload or {}
+            ctx = payload.get("context") or {}
+            if (
+                payload.get("email", "").lower() == current_user.email.lower()
+                or ctx.get("email", "").lower() == current_user.email.lower()
+                or (tenant and payload.get("tenant_id") == tenant.id)
+                or (tenant and ctx.get("tenant_id") == tenant.id)
+            ):
+                filtered.append(wf)
+            if len(filtered) >= limit:
+                break
+        wfs = filtered
+    else:
+        wfs = query.order_by(desc(WorkflowExecution.created_at)).limit(limit).all()
+
     results = []
     for wf in wfs:
+        ordered_tasks = sorted(wf.tasks, key=lambda t: (t.execution_order, t.created_at))
         tasks_data = [
             {
+                "id": t.id,
                 "task_id": t.task_id,
+                "sender_agent": t.sender_agent,
                 "receiver_agent": t.receiver_agent,
                 "task_type": t.task_type,
                 "status": t.status,
                 "is_parallel": t.is_parallel,
+                "execution_order": t.execution_order,
                 "execution_time_ms": t.execution_time_ms,
+                "error_message": t.error_message,
+                "created_at": t.created_at.isoformat() if t.created_at else None,
             }
-            for t in wf.tasks
+            for t in ordered_tasks
         ]
+        total_duration_ms = round(sum(float(t.execution_time_ms or 0) for t in ordered_tasks), 2)
         results.append(
             {
                 "id": wf.id,
                 "workflow_type": wf.workflow_type,
                 "status": wf.status,
                 "initiator": wf.initiator,
+                "input_payload": wf.input_payload,
                 "summary": wf.summary_result,
-                "tasks_count": len(wf.tasks),
+                "error_message": wf.error_message,
+                "tasks_count": len(ordered_tasks),
+                "total_duration_ms": total_duration_ms,
                 "tasks": tasks_data,
+                "approvals_pending": sum(1 for a in (wf.approvals or []) if a.status == "pending"),
                 "created_at": wf.created_at.isoformat(),
             }
         )
@@ -777,12 +843,34 @@ def list_workflows(limit: int = 20, db: Session = Depends(get_db)) -> List[dict[
 
 
 @router.get("/workflows/{workflow_id}")
-def get_workflow_detail(workflow_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Get full audit timeline and outputs for a specific workflow."""
-    wf = db.get(WorkflowExecution, workflow_id)
+def get_workflow_detail(
+    workflow_id: str,
+    current_user: User = Depends(require_authenticated_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Get full audit timeline, dependencies, approvals, and outputs for a specific workflow."""
+    wf = (
+        db.query(WorkflowExecution)
+        .options(selectinload(WorkflowExecution.tasks), selectinload(WorkflowExecution.approvals))
+        .filter(WorkflowExecution.id == workflow_id)
+        .first()
+    )
     if not wf:
         raise HTTPException(status_code=404, detail="Workflow not found.")
 
+    if current_user.role == "tenant":
+        tenant = db.query(Tenant).filter(Tenant.email == current_user.email.strip().lower(), Tenant.is_deleted == False).first()
+        payload = wf.input_payload or {}
+        ctx = payload.get("context") or {}
+        owns = (
+            payload.get("email", "").lower() == current_user.email.lower()
+            or ctx.get("email", "").lower() == current_user.email.lower()
+            or (tenant and (payload.get("tenant_id") == tenant.id or ctx.get("tenant_id") == tenant.id))
+        )
+        if not owns:
+            raise HTTPException(status_code=403, detail="You are not authorized to view this workflow.")
+
+    ordered_tasks = sorted(wf.tasks, key=lambda t: (t.execution_order, t.created_at))
     tasks = [
         {
             "id": t.id,
@@ -796,8 +884,26 @@ def get_workflow_detail(workflow_id: str, db: Session = Depends(get_db)) -> dict
             "is_parallel": t.is_parallel,
             "execution_order": t.execution_order,
             "execution_time_ms": t.execution_time_ms,
+            "error_message": t.error_message,
+            "created_at": t.created_at.isoformat() if t.created_at else None,
+            "updated_at": t.updated_at.isoformat() if t.updated_at else None,
         }
-        for t in wf.tasks
+        for t in ordered_tasks
+    ]
+
+    approvals = [
+        {
+            "id": a.id,
+            "agent_name": a.agent_name,
+            "action_type": a.action_type,
+            "estimated_cost": a.estimated_cost,
+            "description": a.description,
+            "status": a.status,
+            "reviewed_by": a.reviewed_by,
+            "review_notes": a.review_notes,
+            "reviewed_at": a.reviewed_at.isoformat() if a.reviewed_at else None,
+        }
+        for a in (wf.approvals or [])
     ]
 
     return {
@@ -807,14 +913,54 @@ def get_workflow_detail(workflow_id: str, db: Session = Depends(get_db)) -> dict
         "initiator": wf.initiator,
         "input_payload": wf.input_payload,
         "summary_result": wf.summary_result,
+        "error_message": wf.error_message,
         "tasks": tasks,
+        "approvals": approvals,
+        "lifecycle": _build_workflow_lifecycle(wf),
+        "total_duration_ms": round(sum(float(t.execution_time_ms or 0) for t in ordered_tasks), 2),
         "created_at": wf.created_at.isoformat(),
     }
+
+
+@router.post("/workflows/{workflow_id}/retry")
+def retry_workflow(
+    workflow_id: str,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Retry a failed workflow using its original input payload."""
+    wf = db.get(WorkflowExecution, workflow_id)
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found.")
+    if wf.status not in ("failed", "needs_approval"):
+        raise HTTPException(status_code=400, detail=f"Workflow in status '{wf.status}' cannot be retried.")
+
+    orchestrator = OrchestratorAgent(db)
+    payload = wf.input_payload or {}
+    if wf.workflow_type == "interactive_dispatch":
+        return orchestrator.dispatch_interactive_task(
+            prompt=payload.get("prompt", ""),
+            target_agent=payload.get("target_agent"),
+            context=payload.get("context") or {},
+        )
+    if wf.workflow_type == "lead_enquiry":
+        return orchestrator.run_lead_inquiry_workflow(payload)
+    if wf.workflow_type == "tenant_move_out_notice":
+        exp_date = payload.get("expected_move_out_date")
+        parsed_date = date.fromisoformat(exp_date) if isinstance(exp_date, str) and exp_date else None
+        return orchestrator.run_move_out_workflow(
+            tenant_id=payload.get("tenant_id", ""),
+            notice_days=int(payload.get("notice_days", 15)),
+            expected_move_out_date=parsed_date,
+            reason=payload.get("reason"),
+        )
+    raise HTTPException(status_code=400, detail=f"Retry not supported for workflow type '{wf.workflow_type}'.")
 
 
 @router.post("/workflows/move-out")
 def trigger_move_out_workflow(
     payload: MoveOutNoticeRequest,
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Trigger the flagship 15-day move-out notice multi-agent workflow."""
@@ -903,7 +1049,10 @@ def get_priority_relist_queue_api(
 
 
 @router.get("/health/diagnostics")
-def get_system_diagnostics_api(db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_system_diagnostics_api(
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Inspect end-to-end multi-agent bus health, subsystem metrics, and resilience status."""
     orchestrator = OrchestratorAgent(db)
     return orchestrator.get_system_diagnostics()
@@ -935,73 +1084,232 @@ def get_integrations_status() -> dict[str, Any]:
 # Multi-Agent Subsystem Catalog, Dispatcher & Admin Chat Assistant
 # -------------------------------------------------------------
 
+AGENT_CATALOG = [
+    {
+        "id": "orchestrator",
+        "name": "Orchestrator",
+        "display_name": "Central Orchestrator",
+        "functional_role": "Workflow Coordinator & Task Planner",
+        "member": "Coordination Core",
+        "role": "Decomposes operational requests, coordinates parallel & sequential pipelines, and enforces human approval gates.",
+        "responsibilities": [
+            "Decompose incoming requests into structured AgentMessage contracts",
+            "Coordinate parallel execution across Vacancy and Collections agents",
+            "Manage sequential handoffs and aggregate final outcomes",
+        ],
+        "tools": ["dispatch_task", "run_move_out", "run_lead_inquiry", "system_diagnostics", "safety_gate_audit"],
+    },
+    {
+        "id": "leasing",
+        "name": "Leasing Specialist",
+        "display_name": "Lead & Leasing Agent",
+        "functional_role": "Prospect Matching & Tour Scheduling",
+        "member": "Leasing Desk",
+        "role": "Matches prospective residents to vacant beds by budget and city, scores leads, and schedules property tours.",
+        "responsibilities": [
+            "Match prospect requirements against available room inventory",
+            "Receive vacancy handoffs and prepare outreach proposals",
+            "Schedule and reschedule guided property visits",
+        ],
+        "tools": ["match_rooms_for_lead", "process_enquiry", "schedule_visit_tour", "send_whatsapp_outreach"],
+    },
+    {
+        "id": "tenant_support",
+        "name": "Resident Support",
+        "display_name": "Tenant Support Agent",
+        "functional_role": "Resident Concierge & Move-Out Intake",
+        "member": "Resident Services",
+        "role": "Handles resident inquiries, Wi-Fi/mess/curfew policies, complaint triage, and 15-day move-out notice intake.",
+        "responsibilities": [
+            "Validate resident occupancy and record 15-day move-out notices",
+            "Answer property policy, Wi-Fi, and dining schedule queries",
+            "Triage resident complaints and route escalations",
+        ],
+        "tools": ["validate_tenant", "record_move_out_notice", "resident_concierge", "curfew_rules_lookup"],
+    },
+    {
+        "id": "maintenance",
+        "name": "Maintenance Ops",
+        "display_name": "Maintenance & Vendor Agent",
+        "functional_role": "Ticket Triage & Contractor Dispatch",
+        "member": "Facilities Desk",
+        "role": "Triages repair tickets, ranks accredited contractors, prepares room turnover checklists, and flags high-cost approvals.",
+        "responsibilities": [
+            "Evaluate repair severity and match qualified contractors",
+            "Prepare room turnover inspection checklists on move-out",
+            "Trigger human-in-the-loop approval for repairs above threshold",
+        ],
+        "tools": ["triage_ticket", "assign_vendor", "estimate_repair_cost", "request_admin_approval"],
+    },
+    {
+        "id": "collections",
+        "name": "Collections & Finance",
+        "display_name": "Rent & Collections Agent",
+        "functional_role": "Ledger Auditing & Cashflow Forecasting",
+        "member": "Finance Desk",
+        "role": "Audits rent ledgers, computes late fees and deposit settlements, forecasts 30-day cashflow, and prepares reminders.",
+        "responsibilities": [
+            "Audit tenant rent balance and security deposit settlement",
+            "Calculate overdue aging and itemized late fee assessments",
+            "Generate 30-day portfolio collection forecasts",
+        ],
+        "tools": ["get_portfolio_financials", "forecast_collections", "assess_late_fees", "whatsapp_due_reminder"],
+    },
+    {
+        "id": "vacancy_revenue",
+        "name": "Vacancy & Revenue",
+        "display_name": "Vacancy & Revenue Agent",
+        "functional_role": "Occupancy Analytics & Revenue Recovery",
+        "member": "Revenue Desk",
+        "role": "Calculates downtime revenue exposure, tracks portfolio occupancy, and prioritizes vacant beds for relisting.",
+        "responsibilities": [
+            "Calculate 30-day and annualized vacancy revenue loss",
+            "Identify matching pipeline leads for upcoming move-outs",
+            "Prioritize vacant beds in the relist turnaround queue",
+        ],
+        "tools": ["calculate_vacancy_loss", "calculate_portfolio_occupancy", "get_relist_queue", "pricing_optimizer"],
+    },
+    {
+        "id": "facilitator",
+        "name": "Operations Facilitator",
+        "display_name": "Facilitator & Verification Agent",
+        "functional_role": "Execution Supervision & Quality Gate",
+        "member": "Compliance Desk",
+        "role": "Verifies schema compliance of agent outputs, detects cross-agent contradictions, and enforces bounded retries.",
+        "responsibilities": [
+            "Validate agent outputs against required schemas",
+            "Detect contradictions across parallel agent results",
+            "Audit workflow latency and escalate unresolved blockers",
+        ],
+        "tools": ["verify_task_execution", "latency_auditor", "contract_compliance_verifier"],
+    },
+]
+
+
+def _summarize_task_output(output_data: Optional[dict[str, Any]], error_message: Optional[str]) -> Optional[str]:
+    """Create a concise, safe human-readable summary of an agent task's output."""
+    if error_message:
+        return f"Error: {error_message[:140]}"
+    if not output_data:
+        return None
+    if isinstance(output_data.get("summary"), str):
+        return output_data["summary"][:160]
+    if isinstance(output_data.get("message"), str):
+        return output_data["message"][:160]
+    keys = [k for k in output_data.keys() if not k.startswith("_")][:4]
+    return f"Produced {', '.join(keys)}" if keys else "Task completed"
+
+
 @router.get("/agents")
-def list_registered_agents() -> List[dict[str, Any]]:
-    """Retrieve catalog of registered autonomous agents and their capabilities."""
-    return [
-        {
-            "id": "orchestrator",
-            "name": "Central Multi-Agent Orchestrator",
-            "role": "Synthesizes cross-agent workflows, coordinates parallel pipelines, and enforces safety gates.",
-            "status": "online",
-            "tools": ["dispatch_task", "run_move_out", "run_lead_inquiry", "system_diagnostics", "safety_gate_audit"],
-        },
-        {
-            "id": "leasing",
-            "name": "Lead & Leasing Agent",
-            "role": "Manages prospect inquiries, matches vacant beds by budget & city, and books guided visits.",
-            "status": "online",
-            "tools": ["match_rooms_for_lead", "process_enquiry", "schedule_visit_tour", "send_whatsapp_outreach"],
-        },
-        {
-            "id": "tenant_support",
-            "name": "Tenant Support Agent",
-            "role": "Handles resident amenities, Wi-Fi passcodes, mess schedules, and move-out notices.",
-            "status": "online",
-            "tools": ["validate_tenant", "record_move_out_notice", "resident_concierge", "curfew_rules_lookup"],
-        },
-        {
-            "id": "maintenance",
-            "name": "Maintenance & Vendor Agent",
-            "role": "Triages repair tickets, assigns accredited contractors, and routes high-cost tasks to admin.",
-            "status": "online",
-            "tools": ["triage_ticket", "assign_vendor", "estimate_repair_cost", "request_admin_approval"],
-        },
-        {
-            "id": "collections",
-            "name": "Rent & Collections Agent",
-            "role": "Monitors rent ledgers, calculates late fees, forecasts 30-day cashflows, and sends reminders.",
-            "status": "online",
-            "tools": ["get_portfolio_financials", "forecast_collections", "assess_late_fees", "whatsapp_due_reminder"],
-        },
-        {
-            "id": "vacancy_revenue",
-            "name": "Vacancy & Revenue Agent",
-            "role": "Calculates downtime revenue loss, tracks occupancy %, and prioritizes bed turnaround relisting.",
-            "status": "online",
-            "tools": ["calculate_vacancy_loss", "calculate_portfolio_occupancy", "get_relist_queue", "pricing_optimizer"],
-        },
-        {
-            "id": "facilitator",
-            "name": "Operations Facilitator Agent",
-            "role": "Supervises multi-agent execution compliance, audits latency, and prevents dead-letter loops.",
-            "status": "online",
-            "tools": ["verify_task_execution", "latency_auditor", "contract_compliance_verifier"],
-        },
-    ]
+def list_registered_agents(db: Session = Depends(get_db)) -> List[dict[str, Any]]:
+    """Retrieve catalog of registered autonomous agents with live execution telemetry."""
+    recent_records = (
+        db.query(AgentTaskRecord)
+        .filter(AgentTaskRecord.is_deleted == False)
+        .order_by(desc(AgentTaskRecord.created_at))
+        .limit(200)
+        .all()
+    )
+    pending_approvals = (
+        db.query(ApprovalRequest)
+        .filter(ApprovalRequest.status == "pending", ApprovalRequest.is_deleted == False)
+        .all()
+    )
+
+    records_by_agent: dict[str, List[AgentTaskRecord]] = {}
+    for rec in recent_records:
+        records_by_agent.setdefault(rec.receiver_agent, []).append(rec)
+
+    approvals_by_agent: dict[str, List[ApprovalRequest]] = {}
+    for app_req in pending_approvals:
+        approvals_by_agent.setdefault(app_req.agent_name, []).append(app_req)
+
+    enriched = []
+    for meta in AGENT_CATALOG:
+        aid = meta["id"]
+        agent_tasks = records_by_agent.get(aid, [])
+        # Orchestrator also initiates/coordinates tasks even when receiver_agent is a specialist
+        if aid == "orchestrator":
+            agent_tasks = [r for r in recent_records if r.receiver_agent == "orchestrator" or r.sender_agent == "orchestrator"]
+
+        active_tasks = [t for t in agent_tasks if t.status in ("running", "in_progress", "pending")]
+        completed_tasks = [t for t in agent_tasks if t.status == "completed"]
+        failed_tasks = [t for t in agent_tasks if t.status == "failed"]
+        agent_blockers = approvals_by_agent.get(aid, [])
+
+        if active_tasks:
+            live_status = "working"
+        elif agent_blockers or (agent_tasks and agent_tasks[0].status in ("failed", "needs_approval")):
+            live_status = "blocked"
+        else:
+            live_status = "ready"
+
+        avg_ms = (
+            round(sum(float(t.execution_time_ms or 0) for t in completed_tasks) / len(completed_tasks), 1)
+            if completed_tasks
+            else 0.0
+        )
+        latest = agent_tasks[0] if agent_tasks else None
+        blocker_text = None
+        if agent_blockers:
+            blocker_text = f"Waiting on approval: {agent_blockers[0].description[:120]}"
+        elif latest and latest.status == "failed" and latest.error_message:
+            blocker_text = latest.error_message[:140]
+
+        enriched.append(
+            {
+                **meta,
+                "status": live_status,
+                "current_task": (
+                    {
+                        "task_id": active_tasks[0].task_id,
+                        "task_type": active_tasks[0].task_type,
+                        "workflow_id": active_tasks[0].workflow_id,
+                    }
+                    if active_tasks
+                    else None
+                ),
+                "completed_tasks_count": len(completed_tasks),
+                "failed_tasks_count": len(failed_tasks),
+                "avg_execution_time_ms": avg_ms,
+                "last_active_at": latest.created_at.isoformat() if latest and latest.created_at else None,
+                "last_output_summary": _summarize_task_output(latest.output_data, latest.error_message) if latest else None,
+                "blocker": blocker_text,
+                "recent_tasks": [
+                    {
+                        "id": t.id,
+                        "workflow_id": t.workflow_id,
+                        "task_type": t.task_type,
+                        "sender_agent": t.sender_agent,
+                        "receiver_agent": t.receiver_agent,
+                        "status": t.status,
+                        "is_parallel": t.is_parallel,
+                        "execution_time_ms": t.execution_time_ms,
+                        "summary": _summarize_task_output(t.output_data, t.error_message),
+                        "created_at": t.created_at.isoformat() if t.created_at else None,
+                    }
+                    for t in agent_tasks[:5]
+                ],
+            }
+        )
+    return enriched
 
 
 @router.post("/agents/dispatch", response_model=AgentDispatchTaskResponse)
 def dispatch_agent_task(
     payload: AgentDispatchTaskRequest,
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ):
     """Execute dynamic natural-language instructions across registered agents."""
     orchestrator = OrchestratorAgent(db)
+    ctx = dict(payload.context or {})
+    ctx.setdefault("user_role", current_user.role)
+    ctx.setdefault("email", current_user.email)
     result = orchestrator.dispatch_interactive_task(
         prompt=payload.prompt,
         target_agent=payload.target_agent,
-        context=payload.context or {},
+        context=ctx,
     )
     return result
 
@@ -1179,7 +1487,7 @@ def verify_email_otp(payload: VerifyOTPRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/auth/register", response_model=TokenResponse)
-def register_user(payload: UserRegisterRequest, db: Session = Depends(get_db)):
+def register_user(payload: UserRegisterRequest, response: Response, db: Session = Depends(get_db)):
     """
     Register a new user account with hashed password and return access token.
     Enforces email OTP verification when provided, activating verified status.
@@ -1199,11 +1507,14 @@ def register_user(payload: UserRegisterRequest, db: Session = Depends(get_db)):
         # Backward compatibility with unit test suites / non-interactive calls
         is_verified = True
 
+    allowed_self_roles = {"property_manager", "tenant"}
+    assigned_role = payload.role if payload.role in allowed_self_roles else "property_manager"
+
     new_user = User(
         email=normalized_email,
         hashed_password=hash_password(payload.password),
         full_name=payload.full_name.strip(),
-        role=payload.role or "property_manager",
+        role=assigned_role,
         is_active=True,
         is_verified=is_verified,
     )
@@ -1218,6 +1529,7 @@ def register_user(payload: UserRegisterRequest, db: Session = Depends(get_db)):
             logger.warning("Auto-provision tenant record failed: %s", e)
 
     token = create_access_token({"sub": new_user.id, "email": new_user.email, "role": new_user.role})
+    set_auth_cookie(response, token)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -1232,8 +1544,8 @@ def register_user(payload: UserRegisterRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/auth/login", response_model=TokenResponse)
-def login_user(payload: UserLoginRequest, db: Session = Depends(get_db)):
-    """Authenticate with email and password, returning JWT access token and verification status."""
+def login_user(payload: UserLoginRequest, response: Response, db: Session = Depends(get_db)):
+    """Authenticate with email and password, returning JWT access token and HttpOnly session cookie."""
     normalized_email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == normalized_email).first()
     if not user or not verify_password(payload.password, user.hashed_password):
@@ -1242,6 +1554,7 @@ def login_user(payload: UserLoginRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=403, detail="Account is deactivated.")
 
     token = create_access_token({"sub": user.id, "email": user.email, "role": user.role})
+    set_auth_cookie(response, token)
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -1255,27 +1568,18 @@ def login_user(payload: UserLoginRequest, db: Session = Depends(get_db)):
     }
 
 
+@router.post("/auth/logout")
+def logout_user(response: Response):
+    """Clear the HttpOnly authentication session cookie."""
+    clear_auth_cookie(response)
+    return {"success": True, "message": "Logged out successfully."}
+
+
 @router.get("/auth/me")
 def get_current_user_profile(
-    current_user: Optional[User] = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current_user: User = Depends(require_authenticated_user),
 ):
     """Retrieve current authenticated user details."""
-    if not current_user:
-        # Provide fallback demo profile if token is not passed
-        user = db.query(User).first()
-        if user:
-            return {
-                "id": user.id,
-                "email": user.email,
-                "full_name": user.full_name,
-                "role": user.role,
-                "is_verified": bool(user.is_verified),
-                "authenticated": False,
-                "note": "Unauthenticated session (demonstration mode)",
-            }
-        return {"authenticated": False, "role": "guest", "is_verified": False}
-
     return {
         "id": current_user.id,
         "email": current_user.email,
@@ -1346,7 +1650,7 @@ def reset_password_with_otp(payload: ResetPasswordRequest, db: Session = Depends
 def update_user_profile(
     user_id: str,
     payload: UserProfileUpdateRequest,
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ):
     """
@@ -1355,7 +1659,7 @@ def update_user_profile(
     """
     target_user = None
     if user_id.lower() == "me":
-        target_user = current_user or db.query(User).first()
+        target_user = current_user
     else:
         target_user = db.query(User).filter(User.id == user_id).first()
         if not target_user:
@@ -1363,6 +1667,9 @@ def update_user_profile(
 
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found.")
+
+    if target_user.id != current_user.id and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="You can only update your own profile.")
 
     # Update full name
     if payload.full_name and payload.full_name.strip():
@@ -1427,7 +1734,10 @@ class UserUpdateAdminRequest(BaseModel):
 
 
 @router.get("/users")
-def list_users(db: Session = Depends(get_db)) -> List[dict[str, Any]]:
+def list_users(
+    current_user: User = Depends(require_role(["admin"])),
+    db: Session = Depends(get_db),
+) -> List[dict[str, Any]]:
     """List all registered system users for administrative access control and oversight."""
     users = db.query(User).order_by(desc(User.created_at)).all()
     return [
@@ -1448,6 +1758,7 @@ def list_users(db: Session = Depends(get_db)) -> List[dict[str, Any]]:
 def update_user_role(
     user_id: str,
     payload: UserUpdateAdminRequest,
+    current_user: User = Depends(require_role(["admin"])),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Update user role or toggle account activation status."""
@@ -1677,44 +1988,63 @@ def get_resident_profile_data(db: Session, user: User, tenant: Tenant) -> dict[s
     }
 
 
+def _resolve_authorized_resident_user(
+    db: Session,
+    current_user: User,
+    requested_email: Optional[str] = None,
+) -> User:
+    """Resolve the target resident User, enforcing ownership unless caller is admin/manager."""
+    if current_user.role in ("admin", "property_manager") and requested_email and requested_email.strip():
+        target = db.query(User).filter(User.email == requested_email.strip().lower()).first()
+        if not target:
+            raise HTTPException(status_code=404, detail="Resident user not found.")
+        return target
+    if requested_email and requested_email.strip().lower() != current_user.email.strip().lower():
+        raise HTTPException(status_code=403, detail="You are not authorized to access another resident's records.")
+    return current_user
+
+
+def _resolve_authorized_tenant(
+    db: Session,
+    current_user: User,
+    tenant_id: Optional[str] = None,
+    email: Optional[str] = None,
+) -> Tenant:
+    """Resolve the target Tenant, enforcing that tenants can only act on their own record."""
+    if current_user.role in ("admin", "property_manager"):
+        tenant = None
+        if tenant_id:
+            tenant = db.get(Tenant, tenant_id)
+        if not tenant and email:
+            tenant = db.query(Tenant).filter(Tenant.email == email.strip().lower(), Tenant.is_deleted == False).first()
+        if not tenant:
+            tenant = db.query(Tenant).filter(Tenant.email == current_user.email.strip().lower(), Tenant.is_deleted == False).first()
+        if not tenant:
+            raise HTTPException(status_code=404, detail="Resident tenant record not found.")
+        return tenant
+
+    # Tenant role: strictly scoped to current_user
+    own_tenant = db.query(Tenant).filter(Tenant.email == current_user.email.strip().lower(), Tenant.is_deleted == False).first()
+    if not own_tenant:
+        ensure_tenant_provisioned(db, current_user)
+        own_tenant = db.query(Tenant).filter(Tenant.email == current_user.email.strip().lower(), Tenant.is_deleted == False).first()
+    if not own_tenant:
+        raise HTTPException(status_code=404, detail="Resident tenant record not found.")
+    if tenant_id and tenant_id != own_tenant.id:
+        raise HTTPException(status_code=403, detail="You are not authorized to access another resident's records.")
+    if email and email.strip().lower() != current_user.email.strip().lower():
+        raise HTTPException(status_code=403, detail="You are not authorized to access another resident's records.")
+    return own_tenant
+
+
 @router.get("/resident/profile")
 def get_resident_profile(
     email: Optional[str] = Query(None),
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Retrieve full dynamic profile, room assignment, rent ledger, and tickets for the logged-in resident."""
-    target_user = None
-    if current_user:
-        target_user = current_user
-    elif email and email.strip():
-        normalized_email = email.strip().lower()
-        target_user = db.query(User).filter(User.email == normalized_email).first()
-        if not target_user:
-            tenant_rec = db.query(Tenant).filter(Tenant.email == normalized_email, Tenant.is_deleted == False).first()
-            if tenant_rec:
-                from backend.app.core.auth import hash_password
-                target_user = User(
-                    email=normalized_email,
-                    full_name=tenant_rec.full_name,
-                    hashed_password=hash_password("Resident@123"),
-                    role="tenant",
-                    is_active=True,
-                    is_verified=True,
-                )
-                db.add(target_user)
-                db.commit()
-                db.refresh(target_user)
-
-    if not target_user and not (email and email.strip()):
-        # Fallback to first tenant only when no email or credentials are provided (e.g. general demo explore)
-        target_user = db.query(User).filter(User.role == "tenant").first()
-        if not target_user:
-            target_user = db.query(User).first()
-
-    if not target_user:
-        raise HTTPException(status_code=404, detail="Resident user not found.")
-
+    target_user = _resolve_authorized_resident_user(db, current_user, requested_email=email)
     return ensure_tenant_provisioned(db, target_user)
 
 
@@ -1788,29 +2118,11 @@ def get_available_rooms_for_resident(
 @router.post("/resident/book-room")
 def resident_book_room(
     payload: ResidentBookRoomRequest,
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Allow an unallocated resident to choose and book an available bed."""
-    tenant = None
-    if payload.tenant_id:
-        tenant = db.get(Tenant, payload.tenant_id)
-    if not tenant and payload.email:
-        tenant = db.query(Tenant).filter(Tenant.email == payload.email.strip().lower(), Tenant.is_deleted == False).first()
-    if not tenant and current_user:
-        tenant = db.query(Tenant).filter(Tenant.email == current_user.email.strip().lower(), Tenant.is_deleted == False).first()
-
-    if not tenant:
-        # Check if user exists and auto-provision tenant
-        target_email = (payload.email or (current_user.email if current_user else "")).strip().lower()
-        if target_email:
-            user_obj = db.query(User).filter(User.email == target_email).first()
-            if user_obj:
-                ensure_tenant_provisioned(db, user_obj)
-                tenant = db.query(Tenant).filter(Tenant.email == target_email, Tenant.is_deleted == False).first()
-
-    if not tenant:
-        raise HTTPException(status_code=404, detail="Resident tenant record not found.")
+    tenant = _resolve_authorized_tenant(db, current_user, tenant_id=payload.tenant_id, email=payload.email)
 
     # Check if already has an active lease
     existing_lease = db.query(Lease).filter(Lease.tenant_id == tenant.id, Lease.status == "active").first()
@@ -1877,42 +2189,26 @@ def resident_book_room(
 @router.post("/resident/pay-rent")
 def pay_resident_rent(
     payload: ResidentPayRentRequest,
-    current_user: Optional[User] = Depends(get_current_user),
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Record payment for a resident's rent invoice and update ledger in real time."""
+    tenant = _resolve_authorized_tenant(db, current_user, tenant_id=payload.tenant_id, email=payload.email)
     record = None
     if payload.record_id:
         record = db.get(RentRecord, payload.record_id)
+        if record and record.tenant_id != tenant.id and current_user.role not in ("admin", "property_manager"):
+            raise HTTPException(status_code=403, detail="You are not authorized to pay another resident's invoice.")
 
-    if not record and payload.tenant_id:
+    if not record:
         record = (
             db.query(RentRecord)
-            .filter(RentRecord.tenant_id == payload.tenant_id, RentRecord.status != "paid")
+            .filter(RentRecord.tenant_id == tenant.id, RentRecord.status != "paid")
             .order_by(desc(RentRecord.billing_month))
             .first()
         )
 
-    if not record and payload.email:
-        normalized_email = payload.email.strip().lower()
-        tenant = db.query(Tenant).filter(Tenant.email == normalized_email).first()
-        if tenant:
-            record = (
-                db.query(RentRecord)
-                .filter(RentRecord.tenant_id == tenant.id, RentRecord.status != "paid")
-                .order_by(desc(RentRecord.billing_month))
-                .first()
-            )
-
     if not record:
-        tenant = None
-        if payload.tenant_id:
-            tenant = db.get(Tenant, payload.tenant_id)
-        elif payload.email:
-            tenant = db.query(Tenant).filter(Tenant.email == payload.email.strip().lower()).first()
-
-        if not tenant:
-            raise HTTPException(status_code=404, detail="No active rent invoice or tenant found.")
 
         lease = db.query(Lease).filter(Lease.tenant_id == tenant.id, Lease.status == "active").first()
         from datetime import date
@@ -1960,17 +2256,11 @@ def pay_resident_rent(
 @router.post("/resident/tickets")
 def create_resident_ticket(
     payload: ResidentTicketCreateRequest,
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Submit a new maintenance ticket directly from the resident portal."""
-    tenant = None
-    if payload.tenant_id:
-        tenant = db.get(Tenant, payload.tenant_id)
-    elif payload.email:
-        tenant = db.query(Tenant).filter(Tenant.email == payload.email.strip().lower()).first()
-
-    if not tenant:
-        raise HTTPException(status_code=404, detail="Resident tenant record not found.")
+    tenant = _resolve_authorized_tenant(db, current_user, tenant_id=payload.tenant_id, email=payload.email)
 
     lease = db.query(Lease).filter(Lease.tenant_id == tenant.id, Lease.status == "active").first()
     bed = lease.bed if lease else None
@@ -2012,17 +2302,11 @@ def create_resident_ticket(
 @router.post("/resident/moveout")
 def submit_resident_moveout(
     payload: ResidentMoveOutRequest,
+    current_user: User = Depends(require_authenticated_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Submit a 15-day move-out notice from resident portal."""
-    tenant = None
-    if payload.tenant_id:
-        tenant = db.get(Tenant, payload.tenant_id)
-    elif payload.email:
-        tenant = db.query(Tenant).filter(Tenant.email == payload.email.strip().lower()).first()
-
-    if not tenant:
-        raise HTTPException(status_code=404, detail="Resident tenant record not found.")
+    """Submit a 15-day move-out notice from resident portal and trigger multi-agent orchestration."""
+    tenant = _resolve_authorized_tenant(db, current_user, tenant_id=payload.tenant_id, email=payload.email)
 
     tenant.status = "notice"
     lease = db.query(Lease).filter(Lease.tenant_id == tenant.id, Lease.status == "active").first()
@@ -2044,7 +2328,11 @@ def submit_resident_moveout(
 # -------------------------------------------------------------
 
 @router.post("/properties")
-def create_property(payload: PropertyCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+def create_property(
+    payload: PropertyCreate,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Create a new managed PG property."""
     existing = db.query(Property).filter(Property.code == payload.code, Property.is_deleted == False).first()
     if existing:
@@ -2111,7 +2399,12 @@ def get_property(property_id: str, db: Session = Depends(get_db)) -> dict[str, A
 
 
 @router.put("/properties/{property_id}")
-def update_property(property_id: str, payload: PropertyUpdate, db: Session = Depends(get_db)) -> dict[str, Any]:
+def update_property(
+    property_id: str,
+    payload: PropertyUpdate,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Update details of an existing property."""
     prop = db.get(Property, property_id)
     if not prop or prop.is_deleted:
@@ -2126,7 +2419,11 @@ def update_property(property_id: str, payload: PropertyUpdate, db: Session = Dep
 
 
 @router.delete("/properties/{property_id}")
-def delete_property(property_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+def delete_property(
+    property_id: str,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Soft delete a property."""
     prop = db.get(Property, property_id)
     if not prop or prop.is_deleted:
@@ -2295,7 +2592,11 @@ def list_leases(
 
 
 @router.post("/leases")
-def create_lease(payload: LeaseCreate, db: Session = Depends(get_db)) -> dict[str, Any]:
+def create_lease(
+    payload: LeaseCreate,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Create a new lease agreement with strict bed availability verification."""
     tenant = db.get(Tenant, payload.tenant_id)
     if not tenant or tenant.is_deleted:
@@ -2431,7 +2732,11 @@ def quick_create_lease(payload: QuickLeaseCreateRequest, db: Session = Depends(g
 
 
 @router.post("/leases/{lease_id}/terminate")
-def terminate_lease(lease_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+def terminate_lease(
+    lease_id: str,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Terminate an active lease and free the assigned bed."""
     lease = db.get(Lease, lease_id)
     if not lease:
@@ -2453,7 +2758,11 @@ def terminate_lease(lease_id: str, db: Session = Depends(get_db)) -> dict[str, A
 # -------------------------------------------------------------
 
 @router.get("/rent-records")
-def list_rent_records(status: Optional[str] = None, db: Session = Depends(get_db)) -> List[dict[str, Any]]:
+def list_rent_records(
+    status: Optional[str] = None,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
+    db: Session = Depends(get_db),
+) -> List[dict[str, Any]]:
     """List billing records across properties and residents."""
     query = db.query(RentRecord).order_by(desc(RentRecord.due_date))
     if status:
@@ -2484,6 +2793,7 @@ def list_rent_records(status: Optional[str] = None, db: Session = Depends(get_db
 def record_rent_payment(
     record_id: str,
     payload: RentPaymentRequest,
+    current_user: User = Depends(require_role(["admin", "property_manager"])),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Record a resident payment against a rent billing notice (simulated ledger workflow)."""
@@ -2654,90 +2964,14 @@ def assign_ticket_vendor(
 
 
 # -------------------------------------------------------------
-# 14. Interactive Multi-Agent Workspace & Dispatch
-# -------------------------------------------------------------
-
-@router.get("/agents")
-def list_available_agents() -> List[dict[str, Any]]:
-    """Enumerate all 7 specialized agents, their core responsibilities, and operational capabilities."""
-    return [
-        {
-            "id": "orchestrator",
-            "name": "Central Orchestrator Agent",
-            "member": "StayOps AI Core",
-            "status": "online",
-            "role": "Supervisory coordination, workflow formulary, task dispatch, approval gating.",
-            "tools": ["dispatch_task", "verify_dependencies", "record_audit", "system_diagnostics"],
-        },
-        {
-            "id": "leasing",
-            "name": "Lead & Leasing Agent",
-            "member": "StayOps AI Core",
-            "status": "online",
-            "role": "Prospective tenant matching, budget filtering, visit scheduling & rescheduling.",
-            "tools": ["match_leads_to_rooms", "schedule_visit", "reschedule_visit", "lead_scoring"],
-        },
-        {
-            "id": "tenant_support",
-            "name": "Tenant Support Agent",
-            "member": "StayOps AI Core",
-            "status": "online",
-            "role": "Resident communication, move-out notices, complaint SLA triage.",
-            "tools": ["record_move_out_notice", "triage_complaint", "fetch_tenant_profile"],
-        },
-        {
-            "id": "maintenance",
-            "name": "Maintenance & Vendor Agent",
-            "member": "StayOps AI Core",
-            "status": "online",
-            "role": "Work order creation, contractor ranking, turnover inspection verification.",
-            "tools": ["triage_work_order", "rank_vendors", "rate_vendor", "verify_turnover_checklist"],
-        },
-        {
-            "id": "collections",
-            "name": "Rent & Collections Agent",
-            "member": "StayOps AI Core",
-            "status": "online",
-            "role": "Ledger auditing, late fee calculation, 30-day cashflow forecasting.",
-            "tools": ["audit_tenant_balance", "assess_late_fees", "forecast_collections", "generate_receipt"],
-        },
-        {
-            "id": "vacancy_revenue",
-            "name": "Vacancy & Revenue Recovery Agent",
-            "member": "StayOps AI Core",
-            "status": "online",
-            "role": "Downtime revenue loss analytics, priority turnaround queue, occupancy tracking.",
-            "tools": ["calculate_vacancy_loss", "prioritize_relist_queue", "calculate_occupancy"],
-        },
-        {
-            "id": "facilitator",
-            "name": "Facilitator & Verification Agent",
-            "member": "StayOps AI Core",
-            "status": "online",
-            "role": "Supervisory compliance, cross-agent bus integrity, validation score assertion.",
-            "tools": ["verify_task_execution", "assert_safety_constraints", "audit_compliance"],
-        },
-    ]
-
-
-@router.post("/agents/dispatch", response_model=AgentDispatchTaskResponse)
-def dispatch_agent_task(payload: AgentDispatchTaskRequest, db: Session = Depends(get_db)):
-    """Dispatch an interactive operational task to the multi-agent system."""
-    orchestrator = OrchestratorAgent(db)
-    result = orchestrator.dispatch_interactive_task(
-        prompt=payload.prompt,
-        target_agent=payload.target_agent,
-        context=payload.context,
-    )
-    return result
-
-
-# -------------------------------------------------------------
 # 15. Notifications & Actionable Recommendations
 # -------------------------------------------------------------
 
 @router.get("/notifications")
-def get_system_notifications(db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_system_notifications(
+    current_user: User = Depends(require_authenticated_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     """Compile real-time operational notifications, urgent action items, and agent recommendations."""
     notifications = []
 
@@ -2802,49 +3036,6 @@ def get_system_notifications(db: Session = Depends(get_db)) -> dict[str, Any]:
         "urgent_count": sum(1 for n in notifications if n["severity"] in ["urgent", "critical"]),
         "notifications": notifications,
     }
-
-
-# -------------------------------------------------------------
-# 16. Integrations Status & Management (Gemini, Email, Calendar, WhatsApp, ChromaDB)
-# -------------------------------------------------------------
-
-@router.get("/integrations/status", response_model=IntegrationsStatusResponse)
-def get_integrations_status():
-    """Report real-time connectivity and fallback status across all external service integrations."""
-    settings = get_settings()
-
-    # ChromaDB verification
-    vector_ready = False
-    try:
-        from backend.app.rag.vectorstore import DEFAULT_PERSIST_DIR
-        import os
-        vector_ready = os.path.exists(DEFAULT_PERSIST_DIR)
-    except Exception:
-        vector_ready = False
-
-    email_smtp_ready = bool(
-        (getattr(settings, "brevo_api_key", "") or os.getenv("BREVO_API_KEY"))
-        or (getattr(settings, "resend_api_key", "") or os.getenv("RESEND_API_KEY"))
-        or (
-            (getattr(settings, "smtp_user", "") or os.getenv("SMTP_USER"))
-            and (getattr(settings, "smtp_pass", "") or getattr(settings, "smtp_password", "") or os.getenv("SMTP_PASS"))
-        )
-    )
-    calendar_ready = bool(
-        getattr(settings, "google_calendar_client_id", "") and getattr(settings, "google_calendar_client_secret", "")
-    )
-    wa_token = getattr(settings, "whatsapp_access_token", "") or getattr(settings, "whatsapp_token", "") or os.getenv("WHATSAPP_ACCESS_TOKEN")
-    wa_phone = getattr(settings, "whatsapp_phone_number_id", "") or os.getenv("WHATSAPP_PHONE_NUMBER_ID")
-    whatsapp_ready = bool(wa_token and wa_phone)
-
-    return IntegrationsStatusResponse(
-        gemini_configured=settings.has_llm_key(),
-        email_smtp_configured=email_smtp_ready,
-        google_calendar_configured=calendar_ready,
-        whatsapp_configured=whatsapp_ready,
-        vector_store_ready=vector_ready,
-        active_llm_provider=settings.llm_provider if settings.has_llm_key() else "deterministic_local_fallback",
-    )
 
 
 # -------------------------------------------------------------

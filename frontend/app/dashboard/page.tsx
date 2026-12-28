@@ -2,29 +2,17 @@
 
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { routeForRole, useAuth } from "../lib/useAuth";
 
 export default function DashboardRouter() {
   const router = useRouter();
+  const { user, loading } = useAuth();
 
   useEffect(() => {
-    try {
-      const stored = localStorage.getItem("stayops_user");
-      if (stored) {
-        const user = JSON.parse(stored);
-        if (user.role === "tenant") {
-          router.replace("/resident");
-          return;
-        } else if (user.role === "admin") {
-          router.replace("/admin");
-          return;
-        } else {
-          router.replace("/manager");
-          return;
-        }
-      }
-    } catch {}
-    router.replace("/login");
-  }, [router]);
+    if (!loading && user) {
+      router.replace(routeForRole(user.role));
+    }
+  }, [loading, user, router]);
 
   return (
     <div
@@ -34,14 +22,12 @@ export default function DashboardRouter() {
         alignItems: "center",
         justifyContent: "center",
         background: "#f8fafc",
-        fontFamily: "'Inter', sans-serif",
-        color: "#64748b",
+        color: "#475569",
+        fontSize: 14,
+        fontWeight: 500,
       }}
     >
-      <div style={{ textAlign: "center" }}>
-        <div style={{ fontSize: 28, marginBottom: 12 }}>⚡</div>
-        <div style={{ fontSize: 14, fontWeight: 600 }}>Directing to your verified workspace...</div>
-      </div>
+      Verifying session and routing to your workspace...
     </div>
   );
 }

@@ -3,31 +3,9 @@
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-
-function BrandMark() {
-  return (
-    <div
-      style={{
-        width: 44,
-        height: 44,
-        borderRadius: 12,
-        background: "#0f172a",
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        color: "#ffffff",
-        fontWeight: 800,
-        fontSize: 20,
-        letterSpacing: "-0.03em",
-        boxShadow: "0 2px 6px rgba(15, 23, 42, 0.12)",
-      }}
-    >
-      S
-    </div>
-  );
-}
+import { apiFetch, setStoredAuth } from "../lib/api";
+import { routeForRole } from "../lib/useAuth";
+import { IconAlert, IconCheck, StayOpsMark } from "../components/Icons";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -45,17 +23,6 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [otpCountdown, setOtpCountdown] = useState(0);
 
-  const routeByRole = (user: any) => {
-    if (user?.role === "tenant") {
-      router.push("/resident");
-    } else if (user?.role === "admin") {
-      router.push("/admin");
-    } else {
-      router.push("/manager");
-    }
-  };
-
-  // Resend countdown timer
   useEffect(() => {
     if (otpCountdown <= 0) return;
     const timer = setInterval(() => {
@@ -64,157 +31,149 @@ export default function LoginPage() {
     return () => clearInterval(timer);
   }, [otpCountdown]);
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const switchMode = (mode: "login" | "register" | "forgot") => {
+    setAuthMode(mode);
+    setAuthStep("details");
     setAuthError("");
     setAuthSuccessNotice("");
-    setLoading(true);
+    setAuthOtp("");
+  };
 
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (loading) return;
+    setAuthError("");
+    setAuthSuccessNotice("");
+
+    const email = authEmail.trim().toLowerCase();
+    if (!email || !email.includes("@")) {
+      setAuthError("Please enter a valid email address.");
+      return;
+    }
+
+    setLoading(true);
     try {
       if (authMode === "login") {
-        const res = await fetch(`${API_URL}/api/auth/login`, {
+        if (!authPassword) {
+          throw new Error("Please enter your password.");
+        }
+        const res = await apiFetch("/api/auth/login", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            email: authEmail.trim().toLowerCase(),
-            password: authPassword,
-          }),
+          body: JSON.stringify({ email, password: authPassword }),
         });
-
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data.detail || "Invalid email or password. Please try again.");
+          throw new Error(data.detail || "Invalid email or password.");
         }
+        setStoredAuth(data.user, data.access_token);
+        router.push(routeForRole(data.user?.role));
+        return;
+      }
 
-        localStorage.setItem("stayops_user", JSON.stringify(data.user));
-        localStorage.setItem("stayops_token", data.access_token);
-        routeByRole(data.user);
-      } else if (authMode === "register") {
-        // Registration flow
+      if (authMode === "register") {
         if (authStep === "details") {
-          const otpRes = await fetch(`${API_URL}/api/auth/send-otp`, {
+          if (!authFullName.trim()) throw new Error("Full name is required.");
+          if (authPassword.length < 6) throw new Error("Password must be at least 6 characters.");
+
+          const otpRes = await apiFetch("/api/auth/send-otp", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              email: authEmail.trim().toLowerCase(),
+              email,
               full_name: authFullName.trim(),
               role: authRole,
+              purpose: "registration",
             }),
           });
           const otpData = await otpRes.json();
           if (!otpRes.ok) {
-            throw new Error(otpData.detail || "Unable to send verification code. Please check your email.");
+            throw new Error(otpData.detail || "Unable to send verification code.");
           }
-
           setAuthStep("otp");
           setOtpCountdown(60);
           setAuthOtp("");
-          setAuthSuccessNotice(`Verification code sent to ${authEmail}. Please check your inbox.`);
-        } else {
-          // Verify OTP & Complete Registration
-          const cleanedOtp = authOtp.trim();
-          if (cleanedOtp.length !== 6) {
-            throw new Error("Please enter all 6 digits of the verification code.");
-          }
-
-          const vRes = await fetch(`${API_URL}/api/auth/register`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              email: authEmail.trim().toLowerCase(),
-              password: authPassword,
-              full_name: authFullName.trim(),
-              role: authRole,
-              otp: cleanedOtp,
-            }),
-          });
-          const vData = await vRes.json();
-          if (!vRes.ok) {
-            throw new Error(vData.detail || "Verification failed. The code may be incorrect or expired.");
-          }
-          localStorage.setItem("stayops_user", JSON.stringify(vData.user));
-          localStorage.setItem("stayops_token", vData.access_token);
-          routeByRole(vData.user);
+          setAuthSuccessNotice(
+            otpData.dev_otp
+              ? `Verification code sent to ${email}. Development OTP: ${otpData.dev_otp}`
+              : `Verification code sent to ${email}. Check your inbox.`
+          );
+          return;
         }
-      } else if (authMode === "forgot") {
-        // Forgot password flow
+
+        const cleanedOtp = authOtp.trim();
+        if (cleanedOtp.length !== 6) {
+          throw new Error("Enter the 6-digit verification code.");
+        }
+        const regRes = await apiFetch("/api/auth/register", {
+          method: "POST",
+          body: JSON.stringify({
+            email,
+            password: authPassword,
+            full_name: authFullName.trim(),
+            role: authRole,
+            otp: cleanedOtp,
+          }),
+        });
+        const regData = await regRes.json();
+        if (!regRes.ok) {
+          throw new Error(regData.detail || "Verification failed.");
+        }
+        setStoredAuth(regData.user, regData.access_token);
+        router.push(routeForRole(regData.user?.role));
+        return;
+      }
+
+      if (authMode === "forgot") {
         if (authStep === "details") {
-          if (!authEmail.trim()) {
-            throw new Error("Please enter your registered email address.");
-          }
-          const res = await fetch(`${API_URL}/api/auth/forgot-password`, {
+          const res = await apiFetch("/api/auth/forgot-password", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              email: authEmail.trim().toLowerCase(),
-            }),
+            body: JSON.stringify({ email }),
           });
           const data = await res.json();
           if (!res.ok) {
-            throw new Error(data.detail || "Unable to send password reset code. Please check your email.");
+            throw new Error(data.detail || "Unable to send password reset code.");
           }
-
           setAuthStep("otp");
           setOtpCountdown(60);
           setAuthOtp("");
           setResetNewPassword("");
           setResetConfirmPassword("");
-          setAuthSuccessNotice(`Password reset code sent to ${authEmail}. Please check your inbox.`);
-        } else {
-          // Verify OTP & Reset Password
-          const cleanedOtp = authOtp.trim();
-          if (cleanedOtp.length !== 6) {
-            throw new Error("Please enter all 6 digits of the verification code.");
-          }
-          if (!resetNewPassword || resetNewPassword.length < 6) {
-            throw new Error("New password must be at least 6 characters long.");
-          }
-          if (resetNewPassword !== resetConfirmPassword) {
-            throw new Error("Passwords do not match.");
-          }
-
-          const res = await fetch(`${API_URL}/api/auth/reset-password`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              email: authEmail.trim().toLowerCase(),
-              otp: cleanedOtp,
-              new_password: resetNewPassword,
-            }),
-          });
-          const data = await res.json();
-          if (!res.ok) {
-            throw new Error(data.detail || "Password reset failed. The code may be incorrect or expired.");
-          }
-
-          // Automatically sign in the user with the new password
-          try {
-            const loginRes = await fetch(`${API_URL}/api/auth/login`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                email: authEmail.trim().toLowerCase(),
-                password: resetNewPassword,
-              }),
-            });
-            const loginData = await loginRes.json();
-            if (loginRes.ok && loginData.access_token) {
-              localStorage.setItem("stayops_user", JSON.stringify(loginData.user));
-              localStorage.setItem("stayops_token", loginData.access_token);
-              routeByRole(loginData.user);
-              return;
-            }
-          } catch {}
-
-          // Fallback if auto-login fails
-          setAuthSuccessNotice("Password reset successfully! Please sign in with your new password.");
-          setAuthMode("login");
-          setAuthStep("details");
-          setAuthPassword(resetNewPassword);
+          setAuthSuccessNotice(
+            data.dev_otp
+              ? `Reset code sent to ${email}. Development OTP: ${data.dev_otp}`
+              : `Password reset code sent to ${email}.`
+          );
+          return;
         }
+
+        if (authOtp.trim().length !== 6) {
+          throw new Error("Enter the 6-digit reset code.");
+        }
+        if (resetNewPassword.length < 6) {
+          throw new Error("New password must be at least 6 characters.");
+        }
+        if (resetNewPassword !== resetConfirmPassword) {
+          throw new Error("Passwords do not match.");
+        }
+
+        const res = await apiFetch("/api/auth/reset-password", {
+          method: "POST",
+          body: JSON.stringify({
+            email,
+            otp: authOtp.trim(),
+            new_password: resetNewPassword,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Password reset failed.");
+        }
+        setAuthMode("login");
+        setAuthStep("details");
+        setAuthPassword("");
+        setAuthSuccessNotice("Password updated. Sign in with your new credentials.");
       }
     } catch (err: any) {
-      setAuthError(err.message || "An unexpected error occurred. Please try again.");
+      setAuthError(err.message || "Authentication failed.");
     } finally {
       setLoading(false);
     }
@@ -224,631 +183,331 @@ export default function LoginPage() {
     if (otpCountdown > 0 || loading) return;
     setLoading(true);
     setAuthError("");
-    setAuthSuccessNotice("");
     try {
-      const endpoint = authMode === "forgot" ? `${API_URL}/api/auth/forgot-password` : `${API_URL}/api/auth/send-otp`;
-      const bodyPayload = authMode === "forgot"
-        ? { email: authEmail.trim().toLowerCase() }
-        : {
-            email: authEmail.trim().toLowerCase(),
-            full_name: authFullName.trim(),
-            role: authRole,
-            purpose: "registration",
-          };
-
-      const otpRes = await fetch(endpoint, {
+      const endpoint = authMode === "forgot" ? "/api/auth/forgot-password" : "/api/auth/send-otp";
+      const res = await apiFetch(endpoint, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(bodyPayload),
+        body: JSON.stringify({
+          email: authEmail.trim().toLowerCase(),
+          purpose: authMode === "forgot" ? "password_reset" : "registration",
+        }),
       });
-      const otpData = await otpRes.json();
-      if (!otpRes.ok) {
-        throw new Error(otpData.detail || "Unable to resend verification code. Please check your email.");
-      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to resend code.");
       setOtpCountdown(60);
-      setAuthOtp("");
-      setAuthSuccessNotice(`New verification code sent to ${authEmail}. Please check your inbox.`);
+      setAuthSuccessNotice(
+        data.dev_otp ? `New code sent. Development OTP: ${data.dev_otp}` : `New code sent to ${authEmail}.`
+      );
     } catch (err: any) {
-      setAuthError(err.message || "Failed to resend code. Please try again.");
+      setAuthError(err.message || "Could not resend verification code.");
     } finally {
       setLoading(false);
     }
   };
 
-  const handleRoleQuickSelect = async (email: string, pass: string) => {
-    setLoading(true);
-    setAuthError("");
-    setAuthSuccessNotice("");
-    try {
-      const res = await fetch(`${API_URL}/api/auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password: pass }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Sign in failed");
-      }
-      localStorage.setItem("stayops_user", JSON.stringify(data.user));
-      localStorage.setItem("stayops_token", data.access_token);
-      routeByRole(data.user);
-    } catch (err: any) {
-      setAuthError(err.message || "Quick sign in failed.");
-    } finally {
-      setLoading(false);
-    }
+  const fillDemo = (email: string, password: string) => {
+    switchMode("login");
+    setAuthEmail(email);
+    setAuthPassword(password);
   };
 
   return (
     <div
       style={{
         minHeight: "100vh",
+        background: "var(--bg)",
         display: "flex",
         flexDirection: "column",
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: "#f9fafb",
-        padding: "32px 16px",
-        fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
+        padding: 20,
       }}
     >
-      <div
-        style={{
-          width: "100%",
-          maxWidth: 420,
-          background: "#ffffff",
-          borderRadius: 12,
-          padding: "32px 32px",
-          boxShadow: "0 1px 3px 0 rgba(0, 0, 0, 0.05), 0 1px 2px -1px rgba(0, 0, 0, 0.05)",
-          border: "1px solid #e5e7eb",
-        }}
-      >
-        {/* Header */}
-        <div style={{ textAlign: "center", marginBottom: 28 }}>
-          <BrandMark />
-          <h1
-            style={{
-              fontSize: 20,
-              fontWeight: 700,
-              color: "#111827",
-              margin: "14px 0 4px 0",
-              letterSpacing: "-0.02em",
-            }}
-          >
-            StayOps
-          </h1>
-          <p style={{ fontSize: 13, color: "#6b7280", margin: 0 }}>
-            Property operations &amp; resident living
-          </p>
+      <div style={{ width: "100%", maxWidth: 420 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
+          <Link href="/" style={{ display: "flex", alignItems: "center", gap: 10, textDecoration: "none" }}>
+            <StayOpsMark size={28} />
+            <span style={{ fontSize: 16, fontWeight: 700, color: "#0f172a" }}>StayOps AI</span>
+          </Link>
+          <Link href="/" style={{ fontSize: 12, color: "#64748b", textDecoration: "none" }}>
+            Back to overview
+          </Link>
         </div>
 
-        {/* Tab Switcher / Forgot Header */}
-        {authMode === "forgot" ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              marginBottom: 20,
-              paddingBottom: 10,
-              borderBottom: "1px solid #f3f4f6",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode("login");
-                setAuthStep("details");
-                setAuthError("");
-                setAuthSuccessNotice("");
-              }}
+        <div className="card" style={{ padding: 26 }}>
+          <h1 style={{ margin: "0 0 4px 0", fontSize: 20, fontWeight: 700, color: "#0f172a" }}>
+            {authMode === "login"
+              ? "Sign in to StayOps"
+              : authMode === "register"
+              ? "Create your account"
+              : "Reset your password"}
+          </h1>
+          <p style={{ margin: "0 0 18px 0", fontSize: 13, color: "#64748b" }}>
+            {authMode === "login"
+              ? "Access your operations console, resident portal, or admin workspace."
+              : authMode === "register"
+              ? "Register as a property manager or resident with email verification."
+              : "Verify your email to set a new password."}
+          </p>
+
+          {authError && (
+            <div
+              role="alert"
               style={{
-                background: "none",
-                border: "none",
-                color: "#2563eb",
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                padding: "10px 12px",
+                borderRadius: 8,
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                color: "#b91c1c",
                 fontSize: 13,
-                fontWeight: 600,
-                cursor: "pointer",
-                padding: 0,
+                marginBottom: 14,
               }}
             >
-              ← Back to Sign In
-            </button>
-            <span style={{ fontSize: 13, fontWeight: 700, color: "#111827" }}>
-              Forgot Password
-            </span>
-          </div>
-        ) : (
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr",
-              background: "#f3f4f6",
-              borderRadius: 8,
-              padding: 3,
-              marginBottom: 20,
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode("login");
-                setAuthStep("details");
-                setAuthError("");
-                setAuthSuccessNotice("");
-              }}
+              <IconAlert size={16} />
+              <span>{authError}</span>
+            </div>
+          )}
+
+          {authSuccessNotice && (
+            <div
+              role="status"
               style={{
-                padding: "7px 0",
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 8,
+                padding: "10px 12px",
+                borderRadius: 8,
+                background: "#f0fdf4",
+                border: "1px solid #bbf7d0",
+                color: "#15803d",
                 fontSize: 13,
-                fontWeight: 600,
-                borderRadius: 6,
-                border: "none",
-                cursor: "pointer",
-                background: authMode === "login" ? "#ffffff" : "transparent",
-                color: authMode === "login" ? "#111827" : "#6b7280",
-                boxShadow: authMode === "login" ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
-                transition: "all 0.15s ease",
+                marginBottom: 14,
               }}
             >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAuthMode("register");
-                setAuthStep("details");
-                setAuthError("");
-                setAuthSuccessNotice("");
-              }}
-              style={{
-                padding: "7px 0",
-                fontSize: 13,
-                fontWeight: 600,
-                borderRadius: 6,
-                border: "none",
-                cursor: "pointer",
-                background: authMode === "register" ? "#ffffff" : "transparent",
-                color: authMode === "register" ? "#111827" : "#6b7280",
-                boxShadow: authMode === "register" ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
-                transition: "all 0.15s ease",
-              }}
-            >
-              Create Account
-            </button>
-          </div>
-        )}
+              <IconCheck size={16} />
+              <span>{authSuccessNotice}</span>
+            </div>
+          )}
 
-        {/* Status Alerts */}
-        {authError && (
-          <div
-            style={{
-              background: "#fef2f2",
-              border: "1px solid #fee2e2",
-              color: "#b91c1c",
-              padding: "10px 12px",
-              borderRadius: 6,
-              fontSize: 12,
-              marginBottom: 16,
-              lineHeight: 1.4,
-            }}
-          >
-            {authError}
-          </div>
-        )}
-
-        {authSuccessNotice && (
-          <div
-            style={{
-              background: "#f0fdf4",
-              border: "1px solid #dcfce7",
-              color: "#15803d",
-              padding: "10px 12px",
-              borderRadius: 6,
-              fontSize: 12,
-              marginBottom: 16,
-              lineHeight: 1.4,
-            }}
-          >
-            {authSuccessNotice}
-          </div>
-        )}
-
-        {/* Main Form */}
-        <form onSubmit={handleAuthSubmit}>
-          {authStep === "details" ? (
-            <>
-              {authMode === "forgot" ? (
-                <div style={{ marginBottom: 18 }}>
-                  <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 5 }}>
-                    Registered email address
+          <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {authMode === "register" && authStep === "details" && (
+              <>
+                <div>
+                  <label htmlFor="auth-fullname" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>
+                    Full name
                   </label>
                   <input
-                    type="email"
+                    id="auth-fullname"
+                    type="text"
                     required
-                    placeholder="name@stayops.ai"
-                    value={authEmail}
-                    onChange={(e) => setAuthEmail(e.target.value)}
-                    style={{
-                      width: "100%",
-                      padding: "9px 12px",
-                      border: "1px solid #d1d5db",
-                      borderRadius: 6,
-                      fontSize: 13,
-                      color: "#111827",
-                      outline: "none",
-                      boxSizing: "border-box",
-                    }}
+                    value={authFullName}
+                    onChange={(e) => setAuthFullName(e.target.value)}
+                    placeholder="Rajesh Sharma"
                   />
-                  <p style={{ fontSize: 12, color: "#6b7280", margin: "6px 0 0 0", lineHeight: 1.4 }}>
-                    We will send a 6-digit verification code to this email to reset your password.
-                  </p>
                 </div>
-              ) : (
-                <>
-                  {authMode === "register" && (
-                    <>
-                      <div style={{ marginBottom: 14 }}>
-                        <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 5 }}>
-                          Full name
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="e.g. Sonal Sharma"
-                          value={authFullName}
-                          onChange={(e) => setAuthFullName(e.target.value)}
-                          style={{
-                            width: "100%",
-                            padding: "9px 12px",
-                            border: "1px solid #d1d5db",
-                            borderRadius: 6,
-                            fontSize: 13,
-                            color: "#111827",
-                            outline: "none",
-                            boxSizing: "border-box",
-                          }}
-                        />
-                      </div>
-
-                      <div style={{ marginBottom: 14 }}>
-                        <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 5 }}>
-                          Account role
-                        </label>
-                        <select
-                          value={authRole}
-                          onChange={(e) => setAuthRole(e.target.value)}
-                          style={{
-                            width: "100%",
-                            padding: "9px 12px",
-                            border: "1px solid #d1d5db",
-                            borderRadius: 6,
-                            fontSize: 13,
-                            color: "#111827",
-                            outline: "none",
-                            boxSizing: "border-box",
-                            background: "#ffffff",
-                          }}
-                        >
-                          <option value="property_manager">Property Manager</option>
-                          <option value="admin">System Administrator</option>
-                          <option value="tenant">Resident / Tenant</option>
-                        </select>
-                      </div>
-                    </>
-                  )}
-
-                  <div style={{ marginBottom: 14 }}>
-                    <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 5 }}>
-                      Email address
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      placeholder="name@stayops.ai"
-                      value={authEmail}
-                      onChange={(e) => setAuthEmail(e.target.value)}
-                      style={{
-                        width: "100%",
-                        padding: "9px 12px",
-                        border: "1px solid #d1d5db",
-                        borderRadius: 6,
-                        fontSize: 13,
-                        color: "#111827",
-                        outline: "none",
-                        boxSizing: "border-box",
-                      }}
-                    />
-                  </div>
-
-                  <div style={{ marginBottom: 18 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 5 }}>
-                      <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#374151" }}>
-                        Password
-                      </label>
-                      {authMode === "login" && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAuthMode("forgot");
-                            setAuthStep("details");
-                            setAuthError("");
-                            setAuthSuccessNotice("");
-                          }}
-                          style={{
-                            background: "none",
-                            border: "none",
-                            color: "#2563eb",
-                            fontSize: 12,
-                            fontWeight: 500,
-                            cursor: "pointer",
-                            padding: 0,
-                          }}
-                        >
-                          Forgot password?
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="password"
-                      required
-                      placeholder="••••••••"
-                      value={authPassword}
-                      onChange={(e) => setAuthPassword(e.target.value)}
-                      style={{
-                        width: "100%",
-                        padding: "9px 12px",
-                        border: "1px solid #d1d5db",
-                        borderRadius: 6,
-                        fontSize: 13,
-                        color: "#111827",
-                        outline: "none",
-                        boxSizing: "border-box",
-                      }}
-                    />
-                  </div>
-                </>
-              )}
-
-              <button
-                type="submit"
-                disabled={loading}
-                style={{
-                  width: "100%",
-                  background: "#0f172a",
-                  color: "#ffffff",
-                  border: "none",
-                  borderRadius: 6,
-                  padding: "10px",
-                  fontWeight: 600,
-                  fontSize: 13,
-                  cursor: "pointer",
-                  transition: "background 0.15s ease",
-                }}
-              >
-                {loading
-                  ? "Please wait..."
-                  : authMode === "login"
-                  ? "Sign in"
-                  : authMode === "forgot"
-                  ? "Send reset code"
-                  : "Send verification code"}
-              </button>
-            </>
-          ) : (
-            <>
-              {/* OTP Entry Step */}
-              <div style={{ marginBottom: 16 }}>
-                <div style={{ fontSize: 13, color: "#374151", marginBottom: 12, lineHeight: 1.4 }}>
-                  Enter the 6-digit {authMode === "forgot" ? "reset code" : "verification code"} sent to <strong>{authEmail}</strong>.
+                <div>
+                  <label htmlFor="auth-role" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>
+                    Account role
+                  </label>
+                  <select id="auth-role" value={authRole} onChange={(e) => setAuthRole(e.target.value)}>
+                    <option value="property_manager">Property Manager</option>
+                    <option value="tenant">Resident / Tenant</option>
+                  </select>
                 </div>
+              </>
+            )}
+
+            {(authStep === "details" || authMode === "login") && (
+              <div>
+                <label htmlFor="auth-email" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>
+                  Email address
+                </label>
                 <input
-                  type="text"
-                  maxLength={6}
+                  id="auth-email"
+                  type="email"
                   required
-                  value={authOtp}
-                  onChange={(e) => setAuthOtp(e.target.value.replace(/\D/g, ""))}
-                  placeholder="123456"
-                  style={{
-                    width: "100%",
-                    fontSize: 22,
-                    letterSpacing: "0.3em",
-                    textAlign: "center",
-                    padding: "10px",
-                    fontFamily: "monospace",
-                    fontWeight: 700,
-                    border: "1px solid #2563eb",
-                    borderRadius: 6,
-                    boxSizing: "border-box",
-                    outline: "none",
-                  }}
+                  autoComplete="email"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="name@company.com"
                 />
               </div>
+            )}
 
-              {authMode === "forgot" && (
-                <div style={{ marginBottom: 16 }}>
-                  <div style={{ marginBottom: 12 }}>
-                    <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 5 }}>
-                      New password
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      placeholder="At least 6 characters"
-                      value={resetNewPassword}
-                      onChange={(e) => setResetNewPassword(e.target.value)}
-                      style={{
-                        width: "100%",
-                        padding: "9px 12px",
-                        border: "1px solid #d1d5db",
-                        borderRadius: 6,
-                        fontSize: 13,
-                        color: "#111827",
-                        outline: "none",
-                        boxSizing: "border-box",
-                      }}
-                    />
-                  </div>
-
-                  <div>
-                    <label style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#374151", marginBottom: 5 }}>
-                      Confirm new password
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      placeholder="Re-enter new password"
-                      value={resetConfirmPassword}
-                      onChange={(e) => setResetConfirmPassword(e.target.value)}
-                      style={{
-                        width: "100%",
-                        padding: "9px 12px",
-                        border: "1px solid #d1d5db",
-                        borderRadius: 6,
-                        fontSize: 13,
-                        color: "#111827",
-                        outline: "none",
-                        boxSizing: "border-box",
-                      }}
-                    />
-                  </div>
+            {(authMode === "login" || (authMode === "register" && authStep === "details")) && (
+              <div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                  <label htmlFor="auth-password" style={{ fontSize: 12, fontWeight: 600, color: "#334155" }}>
+                    Password
+                  </label>
+                  {authMode === "login" && (
+                    <button
+                      type="button"
+                      onClick={() => switchMode("forgot")}
+                      style={{ background: "none", border: "none", padding: 0, fontSize: 12, color: "#1d4ed8", fontWeight: 500 }}
+                    >
+                      Forgot password?
+                    </button>
+                  )}
                 </div>
-              )}
+                <input
+                  id="auth-password"
+                  type="password"
+                  required
+                  autoComplete={authMode === "login" ? "current-password" : "new-password"}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder="Enter your password"
+                />
+              </div>
+            )}
 
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 16 }}>
+            {authStep === "otp" && (authMode === "register" || authMode === "forgot") && (
+              <>
+                <div>
+                  <label htmlFor="auth-otp" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>
+                    6-digit verification code
+                  </label>
+                  <input
+                    id="auth-otp"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={authOtp}
+                    onChange={(e) => setAuthOtp(e.target.value.replace(/\D/g, ""))}
+                    placeholder="123456"
+                    className="tabular-nums"
+                  />
+                </div>
+
+                {authMode === "forgot" && (
+                  <>
+                    <div>
+                      <label htmlFor="reset-pass" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>
+                        New password
+                      </label>
+                      <input
+                        id="reset-pass"
+                        type="password"
+                        required
+                        value={resetNewPassword}
+                        onChange={(e) => setResetNewPassword(e.target.value)}
+                        placeholder="At least 6 characters"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="reset-confirm" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>
+                        Confirm new password
+                      </label>
+                      <input
+                        id="reset-confirm"
+                        type="password"
+                        required
+                        value={resetConfirmPassword}
+                        onChange={(e) => setResetConfirmPassword(e.target.value)}
+                        placeholder="Re-enter new password"
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+                  <button
+                    type="button"
+                    onClick={() => setAuthStep("details")}
+                    style={{ background: "none", border: "none", padding: 0, color: "#64748b" }}
+                  >
+                    Change details
+                  </button>
+                  <button
+                    type="button"
+                    disabled={otpCountdown > 0 || loading}
+                    onClick={handleResendOtp}
+                    style={{ background: "none", border: "none", padding: 0, color: otpCountdown > 0 ? "#94a3b8" : "#1d4ed8", fontWeight: 600 }}
+                  >
+                    {otpCountdown > 0 ? `Resend in ${otpCountdown}s` : "Resend code"}
+                  </button>
+                </div>
+              </>
+            )}
+
+            <button type="submit" disabled={loading} className="btn-primary" style={{ width: "100%", padding: "10px 14px" }}>
+              {loading
+                ? "Please wait..."
+                : authMode === "login"
+                ? "Sign in"
+                : authMode === "register"
+                ? authStep === "details"
+                  ? "Continue"
+                  : "Verify & Create Account"
+                : authStep === "details"
+                ? "Send reset code"
+                : "Reset password"}
+            </button>
+          </form>
+
+          <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid #f1f5f9", textAlign: "center", fontSize: 13, color: "#64748b" }}>
+            {authMode === "login" ? (
+              <>
+                Need an account?{" "}
                 <button
                   type="button"
-                  onClick={() => setAuthStep("details")}
-                  style={{ background: "none", border: "none", color: "#6b7280", cursor: "pointer", padding: 0 }}
+                  onClick={() => switchMode("register")}
+                  style={{ background: "none", border: "none", padding: 0, color: "#1d4ed8", fontWeight: 600 }}
                 >
-                  ← Edit details
+                  Create one
                 </button>
+              </>
+            ) : (
+              <>
+                Already have an account?{" "}
                 <button
                   type="button"
-                  onClick={handleResendOtp}
-                  disabled={otpCountdown > 0 || loading}
-                  style={{
-                    background: "none",
-                    border: "none",
-                    color: otpCountdown > 0 ? "#9ca3af" : "#2563eb",
-                    cursor: otpCountdown > 0 || loading ? "not-allowed" : "pointer",
-                    padding: 0,
-                    fontWeight: 600,
-                    fontSize: 12,
-                    textDecoration: otpCountdown > 0 ? "none" : "underline",
-                  }}
+                  onClick={() => switchMode("login")}
+                  style={{ background: "none", border: "none", padding: 0, color: "#1d4ed8", fontWeight: 600 }}
                 >
-                  {otpCountdown > 0 ? `Resend in ${otpCountdown}s` : "Resend code"}
+                  Sign in
                 </button>
-              </div>
-
-              <button
-                type="submit"
-                disabled={loading}
-                style={{
-                  width: "100%",
-                  background: "#0f172a",
-                  color: "#ffffff",
-                  border: "none",
-                  borderRadius: 6,
-                  padding: "10px",
-                  fontWeight: 600,
-                  fontSize: 13,
-                  cursor: "pointer",
-                }}
-              >
-                {loading
-                  ? "Verifying..."
-                  : authMode === "forgot"
-                  ? "Reset password & Sign in"
-                  : "Complete registration"}
-              </button>
-            </>
-          )}
-        </form>
-
-        {/* Quick Role Profiles */}
-        <div style={{ marginTop: 24, borderTop: "1px solid #f3f4f6", paddingTop: 18 }}>
-          <div style={{ fontSize: 11, fontWeight: 600, color: "#9ca3af", textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: 10 }}>
-            Quick Sign-In (Verified Roles)
-          </div>
-
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => handleRoleQuickSelect("manager@stayops.ai", "Manager@123")}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: "8px 10px",
-                background: "#f9fafb",
-                border: "1px solid #e5e7eb",
-                borderRadius: 6,
-                cursor: "pointer",
-                textAlign: "left",
-                transition: "border-color 0.15s ease",
-              }}
-            >
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "#111827" }}>Property Manager</div>
-                <div style={{ fontSize: 11, color: "#6b7280" }}>manager@stayops.ai</div>
-              </div>
-              <span style={{ fontSize: 11, color: "#2563eb", fontWeight: 600 }}>Access /manager →</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleRoleQuickSelect("admin@stayops.ai", "Admin@123")}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: "8px 10px",
-                background: "#f9fafb",
-                border: "1px solid #e5e7eb",
-                borderRadius: 6,
-                cursor: "pointer",
-                textAlign: "left",
-                transition: "border-color 0.15s ease",
-              }}
-            >
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "#111827" }}>System Administrator</div>
-                <div style={{ fontSize: 11, color: "#6b7280" }}>admin@stayops.ai</div>
-              </div>
-              <span style={{ fontSize: 11, color: "#7c3aed", fontWeight: 600 }}>Access /admin →</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => handleRoleQuickSelect("resident@stayops.ai", "Resident@123")}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: "8px 10px",
-                background: "#f9fafb",
-                border: "1px solid #e5e7eb",
-                borderRadius: 6,
-                cursor: "pointer",
-                textAlign: "left",
-                transition: "border-color 0.15s ease",
-              }}
-            >
-              <div>
-                <div style={{ fontSize: 12, fontWeight: 600, color: "#111827" }}>Resident Tenant</div>
-                <div style={{ fontSize: 11, color: "#6b7280" }}>resident@stayops.ai (Room 101-A)</div>
-              </div>
-              <span style={{ fontSize: 11, color: "#16a34a", fontWeight: 600 }}>Access /resident →</span>
-            </button>
+              </>
+            )}
           </div>
         </div>
 
-        {/* Back Link */}
-        <div style={{ textAlign: "center", marginTop: 18 }}>
-          <Link href="/" style={{ fontSize: 12, color: "#6b7280", textDecoration: "none" }}>
-            ← Back to homepage
-          </Link>
+        {/* Seeded local demo accounts helper */}
+        <div className="card" style={{ marginTop: 12, padding: 14 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: "#64748b", textTransform: "uppercase", marginBottom: 8 }}>
+            Seeded Demo Accounts (populates login form)
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={() => fillDemo("admin@stayops.ai", "Admin@123")}
+              className="btn-secondary"
+              style={{ flex: 1, fontSize: 12, padding: "6px 8px" }}
+            >
+              Admin
+            </button>
+            <button
+              type="button"
+              onClick={() => fillDemo("manager@stayops.ai", "Manager@123")}
+              className="btn-secondary"
+              style={{ flex: 1, fontSize: 12, padding: "6px 8px" }}
+            >
+              Manager
+            </button>
+            <button
+              type="button"
+              onClick={() => fillDemo("resident@stayops.ai", "Resident@123")}
+              className="btn-secondary"
+              style={{ flex: 1, fontSize: 12, padding: "6px 8px" }}
+            >
+              Resident
+            </button>
+          </div>
         </div>
       </div>
     </div>

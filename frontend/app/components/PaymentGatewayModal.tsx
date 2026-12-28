@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import QRCode from "qrcode";
+import { apiFetch } from "../lib/api";
 
 interface PaymentGatewayModalProps {
   isOpen: boolean;
@@ -154,9 +155,8 @@ export default function PaymentGatewayModal({
     setTimeout(async () => {
       const finalRef = customUtr?.trim() || txnId;
       try {
-        const res = await fetch(`${API_URL}/api/resident/pay-rent`, {
+        const res = await apiFetch("/api/resident/pay-rent", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             record_id: invoiceId,
             tenant_id: tenantId,

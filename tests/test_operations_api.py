@@ -42,6 +42,12 @@ def client_with_db():
         Base.metadata.drop_all(bind=engine)
 
 
+def _login_headers(client: TestClient, email: str = "manager@stayops.ai", password: str = "Manager@123") -> dict[str, str]:
+    resp = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
 class TestOperationsAPI:
     def test_dashboard_metrics_endpoint(self, client_with_db):
         client, session = client_with_db
@@ -107,6 +113,7 @@ class TestOperationsAPI:
 
     def test_trigger_move_out_workflow_api(self, client_with_db):
         client, session = client_with_db
+        headers = _login_headers(client)
         rohan = session.query(Tenant).filter_by(full_name="Rohan Mehta").first()
 
         resp = client.post(
@@ -116,6 +123,7 @@ class TestOperationsAPI:
                 "notice_days": 15,
                 "reason": "Office transfer to Mumbai",
             },
+            headers=headers,
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -126,7 +134,7 @@ class TestOperationsAPI:
         assert data["rent_status"]["outstanding_balance"] == 0.0
 
         # Check workflow detail endpoint
-        wf_resp = client.get(f"/api/workflows/{data['workflow_id']}")
+        wf_resp = client.get(f"/api/workflows/{data['workflow_id']}", headers=headers)
         assert wf_resp.status_code == 200
         wf_detail = wf_resp.json()
         assert len(wf_detail["tasks"]) == 6
@@ -134,15 +142,17 @@ class TestOperationsAPI:
     def test_approval_review_flow_and_validation(self, client_with_db):
         """Test listing pending approvals and submitting review decision."""
         client, session = client_with_db
+        headers = _login_headers(client)
         rohan = session.query(Tenant).filter_by(full_name="Rohan Mehta").first()
 
         # Trigger workflow to create a pending approval
         client.post(
             "/api/workflows/move-out",
             json={"tenant_id": rohan.id, "notice_days": 15},
+            headers=headers,
         )
 
-        approvals_resp = client.get("/api/approvals")
+        approvals_resp = client.get("/api/approvals", headers=headers)
         assert approvals_resp.status_code == 200
         approvals = approvals_resp.json()
         assert len(approvals) >= 1
@@ -152,6 +162,7 @@ class TestOperationsAPI:
         bad_resp = client.post(
             f"/api/approvals/{approval_id}/review",
             json={"action": "invalid_choice", "reviewed_by": "Tester"},
+            headers=headers,
         )
         assert bad_resp.status_code == 400
 
@@ -159,6 +170,7 @@ class TestOperationsAPI:
         good_resp = client.post(
             f"/api/approvals/{approval_id}/review",
             json={"action": "approved", "reviewed_by": "Ops Manager", "notes": "Approved clean"},
+            headers=headers,
         )
         assert good_resp.status_code == 200
         assert good_resp.json()["status"] == "approved"
@@ -166,9 +178,11 @@ class TestOperationsAPI:
     def test_move_out_invalid_tenant_returns_400(self, client_with_db):
         """Test move-out API returns 400 when tenant does not exist."""
         client, _ = client_with_db
+        headers = _login_headers(client)
         resp = client.post(
             "/api/workflows/move-out",
             json={"tenant_id": "nonexistent-tenant-id", "notice_days": 15},
+            headers=headers,
         )
         assert resp.status_code == 400
         assert "not found" in resp.json()["detail"].lower()
@@ -246,7 +260,8 @@ class TestOperationsAPI:
     def test_system_diagnostics_endpoint(self, client_with_db):
         """Test the system diagnostics endpoint returns status of all 7 agents and system state."""
         client, _ = client_with_db
-        resp = client.get("/api/health/diagnostics")
+        headers = _login_headers(client, "admin@stayops.ai", "Admin@123")
+        resp = client.get("/api/health/diagnostics", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "operational"
@@ -284,6 +299,7 @@ class TestOperationsAPI:
     def test_user_profile_update_endpoint(self, client_with_db):
         """Test user profile update endpoint handles name, new email, and phone properly."""
         client, session = client_with_db
+        headers = _login_headers(client, "resident@stayops.ai", "Resident@123")
 
         # 1. Update resident profile
         update_resp = client.put(
@@ -294,6 +310,7 @@ class TestOperationsAPI:
                 "phone": "+919999888877",
                 "password": "newsecretpassword123",
             },
+            headers=headers,
         )
         assert update_resp.status_code == 200
         data = update_resp.json()
@@ -317,6 +334,7 @@ class TestOperationsAPI:
         dup_resp = client.put(
             "/api/users/new.resident.email@stayops.ai/profile",
             json={"email": "admin@stayops.ai"},
+            headers=headers,
         )
         assert dup_resp.status_code == 400
         assert "already in use" in dup_resp.json()["detail"]

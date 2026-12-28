@@ -22,6 +22,15 @@ from backend.app.models.tenant import Tenant, Lease
 client = TestClient(app)
 
 
+def _manager_headers() -> dict[str, str]:
+    resp = client.post(
+        "/api/auth/login",
+        json={"email": "manager@stayops.ai", "password": "Manager@123"},
+    )
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
 @pytest.fixture(scope="module", autouse=True)
 def setup_db():
     Base.metadata.create_all(bind=engine)
@@ -117,6 +126,7 @@ class TestAuthenticationEndpoints:
 class TestPropertyAndUnitCRUD:
     def test_create_and_delete_property(self):
         import time
+        headers = _manager_headers()
         code = f"TEST-PROP-{int(time.time()) % 10000}"
         create_resp = client.post(
             "/api/properties",
@@ -130,6 +140,7 @@ class TestPropertyAndUnitCRUD:
                 "total_floors": 2,
                 "amenities": ["Wi-Fi", "Housekeeping"],
             },
+            headers=headers,
         )
         assert create_resp.status_code == 200
         prop_id = create_resp.json()["id"]
@@ -138,18 +149,20 @@ class TestPropertyAndUnitCRUD:
         update_resp = client.put(
             f"/api/properties/{prop_id}",
             json={"name": "StayOps Demo Residency (Updated)"},
+            headers=headers,
         )
         assert update_resp.status_code == 200
         assert update_resp.json()["name"] == "StayOps Demo Residency (Updated)"
 
         # Soft delete property
-        del_resp = client.delete(f"/api/properties/{prop_id}")
+        del_resp = client.delete(f"/api/properties/{prop_id}", headers=headers)
         assert del_resp.status_code == 200
         assert del_resp.json()["status"] == "deleted"
 
 
 class TestTenantAndLeaseGuards:
     def test_lease_assignment_bed_guard(self):
+        headers = _manager_headers()
         db = SessionLocal()
         # Find an occupied bed
         occupied_bed = db.query(Bed).filter(Bed.status == "occupied").first()
@@ -167,11 +180,13 @@ class TestTenantAndLeaseGuards:
                     "monthly_rent": 12000.0,
                     "security_deposit": 24000.0,
                 },
+                headers=headers,
             )
             assert resp.status_code == 400
             assert "already occupied" in resp.json()["detail"].lower()
 
     def test_lease_termination_releases_bed(self):
+        headers = _manager_headers()
         db = SessionLocal()
         # Find a tenant and create a test available bed
         prop = db.query(Property).filter(Property.is_deleted == False).first()
@@ -196,12 +211,13 @@ class TestTenantAndLeaseGuards:
                 "monthly_rent": 9000.0,
                 "security_deposit": 18000.0,
             },
+            headers=headers,
         )
         assert lease_resp.status_code == 200
         lease_id = lease_resp.json()["id"]
 
         # Terminate lease
-        term_resp = client.post(f"/api/leases/{lease_id}/terminate")
+        term_resp = client.post(f"/api/leases/{lease_id}/terminate", headers=headers)
         assert term_resp.status_code == 200
         assert term_resp.json()["status"] == "terminated"
 
@@ -214,13 +230,15 @@ class TestTenantAndLeaseGuards:
 
 class TestRentLedgerAndPayments:
     def test_list_rent_records(self):
-        resp = client.get("/api/rent-records")
+        headers = _manager_headers()
+        resp = client.get("/api/rent-records", headers=headers)
         assert resp.status_code == 200
         records = resp.json()
         assert isinstance(records, list)
         assert len(records) > 0
 
     def test_record_rent_payment(self):
+        headers = _manager_headers()
         db = SessionLocal()
         from backend.app.models.financial import RentRecord
         record = db.query(RentRecord).filter(RentRecord.status.in_(["pending", "overdue"])).first()
@@ -231,6 +249,7 @@ class TestRentLedgerAndPayments:
             resp = client.post(
                 f"/api/rent-records/{record_id}/pay",
                 json={"amount": 5000.0, "payment_method": "UPI", "notes": "Automated test payment"},
+                headers=headers,
             )
             assert resp.status_code == 200
             data = resp.json()
@@ -252,9 +271,11 @@ class TestInteractiveAgentWorkspace:
         assert "maintenance" in agent_ids
 
     def test_dispatch_interactive_task(self):
+        headers = _manager_headers()
         resp = client.post(
             "/api/agents/dispatch",
             json={"prompt": "Analyze 30-day vacancy revenue loss exposure", "target_agent": "vacancy_revenue"},
+            headers=headers,
         )
         assert resp.status_code == 200
         data = resp.json()
@@ -266,7 +287,8 @@ class TestInteractiveAgentWorkspace:
 
 class TestNotifications:
     def test_get_notifications(self):
-        resp = client.get("/api/notifications")
+        headers = _manager_headers()
+        resp = client.get("/api/notifications", headers=headers)
         assert resp.status_code == 200
         data = resp.json()
         assert "total_notifications" in data

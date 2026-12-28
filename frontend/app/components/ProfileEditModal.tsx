@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import { apiFetch } from "../lib/api";
 
 interface UserProfile {
   id: string;
@@ -79,11 +80,8 @@ export default function ProfileEditModal({
     setLoading(true);
     try {
       const userId = currentUser?.id || "me";
-      const res = await fetch(`${API_URL}/api/users/${userId}/profile`, {
+      const res = await apiFetch(`/api/users/${userId}/profile`, {
         method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-        },
         body: JSON.stringify({
           full_name: fullName.trim(),
           email: email.trim().toLowerCase(),
