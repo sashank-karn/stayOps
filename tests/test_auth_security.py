@@ -66,13 +66,21 @@ def test_rbac_and_tenant_isolation():
     assert client.get("/api/resident/profile?email=admin@stayops.ai", headers=headers).status_code == 403
     # Cannot self-escalate to admin on registration
     import time
+    email = f"escalation_{int(time.time())}@stayops.ai"
+    from backend.app.core.otp import create_and_send_otp
+    from backend.app.db.session import SessionLocal
+    db = SessionLocal()
+    code, _ = create_and_send_otp(db, email)
+    db.close()
     reg = client.post(
         "/api/auth/register",
         json={
-            "email": f"escalation_{int(time.time())}@stayops.ai",
+            "email": email,
             "password": "Password123!",
             "full_name": "Test Escalation",
+            "phone": "+919999000121",
             "role": "admin",
+            "otp": code,
         },
     )
     assert reg.status_code == 200

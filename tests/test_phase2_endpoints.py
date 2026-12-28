@@ -61,6 +61,12 @@ class TestAuthenticationEndpoints:
     def test_register_new_user(self):
         import time
         email = f"testuser_{int(time.time())}@stayops.ai"
+        denied = client.post('/api/auth/register', json={'email': email, 'password': 'SecurePassword@123', 'full_name': 'Test Engineer', 'phone': '+919999000123'})
+        assert denied.status_code == 400
+        from backend.app.core.otp import create_and_send_otp
+        db = SessionLocal()
+        code, _ = create_and_send_otp(db, email)
+        db.close()
         resp = client.post(
             "/api/auth/register",
             json={
@@ -68,12 +74,18 @@ class TestAuthenticationEndpoints:
                 "password": "SecurePassword@123",
                 "full_name": "Test Engineer",
                 "role": "property_manager",
+                "phone": "+919999000123",
+                "otp": code,
             },
         )
         assert resp.status_code == 200
         data = resp.json()
         assert "access_token" in data
         assert data["user"]["email"] == email
+        db = SessionLocal()
+        from backend.app.models.user import User
+        assert db.query(User).filter_by(email=email).first().phone == "+919999000123"
+        db.close()
 
     def test_send_and_verify_otp_flow(self):
         import time
@@ -103,6 +115,7 @@ class TestAuthenticationEndpoints:
                 "email": email,
                 "password": "SecurePassword@123",
                 "full_name": "OTP Verified User",
+                "phone": "+919999000124",
                 "role": "tenant",
                 "otp": otp_code,
             },

@@ -13,6 +13,7 @@ export default function LoginPage() {
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authFullName, setAuthFullName] = useState("");
+  const [authPhone, setAuthPhone] = useState("");
   const [authRole, setAuthRole] = useState("property_manager");
   const [resetNewPassword, setResetNewPassword] = useState("");
   const [resetConfirmPassword, setResetConfirmPassword] = useState("");
@@ -73,6 +74,7 @@ export default function LoginPage() {
       if (authMode === "register") {
         if (authStep === "details") {
           if (!authFullName.trim()) throw new Error("Full name is required.");
+          if (!/^\+?[0-9\s()\-]{7,25}$/.test(authPhone.trim()) || authPhone.replace(/\D/g, "").length < 7 || authPhone.replace(/\D/g, "").length > 16) throw new Error("Enter a valid phone number, including country code.");
           if (authPassword.length < 6) throw new Error("Password must be at least 6 characters.");
 
           const otpRes = await apiFetch("/api/auth/send-otp", {
@@ -109,6 +111,7 @@ export default function LoginPage() {
             email,
             password: authPassword,
             full_name: authFullName.trim(),
+            phone: authPhone.trim(),
             role: authRole,
             otp: cleanedOtp,
           }),
@@ -307,6 +310,11 @@ export default function LoginPage() {
                     onChange={(e) => setAuthFullName(e.target.value)}
                     placeholder="Rajesh Sharma"
                   />
+                </div>
+                <div>
+                  <label htmlFor="auth-phone" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>Phone number</label>
+                  <input id="auth-phone" type="tel" required autoComplete="tel" value={authPhone} onChange={(e) => setAuthPhone(e.target.value)} placeholder="+91 98765 43210" />
+                  <p style={{ fontSize: 12, color: "#64748b", margin: "5px 0 0" }}>Phone verification is not available yet. We verify your email.</p>
                 </div>
                 <div>
                   <label htmlFor="auth-role" style={{ display: "block", fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>

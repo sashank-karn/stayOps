@@ -9,11 +9,18 @@ def test_new_resident_unallocated_profile():
     import uuid
     uid = uuid.uuid4().hex[:8]
     email = f"resident_{uid}@example.com"
+    from backend.app.core.otp import create_and_send_otp
+    from backend.app.db.session import SessionLocal
+    db = SessionLocal()
+    code, _ = create_and_send_otp(db, email)
+    db.close()
     reg_res = client.post("/api/auth/register", json={
         "email": email,
         "password": "Password123!",
         "full_name": f"New Resident {uid}",
-        "role": "tenant"
+        "role": "tenant",
+        "phone": "+919" + str(int(uid, 16)).zfill(10),
+        "otp": code
     })
     assert reg_res.status_code == 200, reg_res.text
     headers = {"Authorization": f"Bearer {reg_res.json()['access_token']}"}

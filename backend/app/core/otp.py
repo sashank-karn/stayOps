@@ -33,7 +33,7 @@ def send_otp_email(email: str, otp_code: str, purpose: str = "registration") -> 
     Send OTP verification email via SMTP if configured,
     or log clearly for local/dev verification.
     """
-    subject = f"Your StayOps AI Verification Code: {otp_code}"
+    subject = "Your StayOps verification code"
     purpose_label = "Registration & Account Authorization" if purpose == "registration" else "Account Security Verification"
 
     text_body = (
@@ -49,14 +49,14 @@ def send_otp_email(email: str, otp_code: str, purpose: str = "registration") -> 
     <head><meta charset="utf-8"></head>
     <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px;">
       <div style="max-width: 500px; margin: 0 auto; background: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
-        <div style="background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 100%); padding: 24px; text-align: center;">
+        <div style="background: #0f5c4d; padding: 24px; text-align: left;">
           <h1 style="color: #ffffff; margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em;">StayOps AI</h1>
           <p style="color: #bfdbfe; margin: 6px 0 0 0; font-size: 13px;">Smart PG & Co-Living Operations</p>
         </div>
         <div style="padding: 28px 24px; color: #1e293b;">
-          <h2 style="font-size: 18px; font-weight: 700; color: #0f172a; margin-top: 0;">Email Verification Required</h2>
+          <h2 style="font-size: 18px; font-weight: 700; color: #0f172a; margin-top: 0;">Your verification code</h2>
           <p style="font-size: 14px; line-height: 1.5; color: #475569;">
-            Thank you for registering with StayOps AI. Please use the authorization code below to verify your email address and activate your account:
+            Enter this code to complete your StayOps email verification:
           </p>
           <div style="background: #f1f5f9; border: 2px dashed #cbd5e1; border-radius: 8px; padding: 18px; text-align: center; margin: 24px 0;">
             <span style="font-family: 'Courier New', Courier, monospace; font-size: 32px; font-weight: 800; letter-spacing: 6px; color: #1d4ed8;">
@@ -191,7 +191,14 @@ def send_otp_email(email: str, otp_code: str, purpose: str = "registration") -> 
                 logger.warning("[StayOps Security] SMTP dispatch failed (%s), falling back to console dispatch", e)
                 print(f"[StayOps Security Warning] SMTP send failed: {e}")
 
-    # Always log clearly for transparency, debugging, and local evaluation
+    # Never log verification codes in staging or production.
+    if sent_via_http or sent_via_smtp:
+        return True
+    if settings.app_env != "development" or not settings.app_debug:
+        logger.error("Verification email delivery failed")
+        return False
+
+    # Local-only preview for development.
     dispatch_channel = "Resend HTTP API" if resend_key and sent_via_http else ("Brevo HTTP API" if brevo_key and sent_via_http else ("SMTP" if sent_via_smtp else "console/dev"))
     logger.info(
         "[StayOps Security OTP] Code: %s | Recipient: %s | Purpose: %s | Expiry: %dm | Channel: %s",
@@ -242,7 +249,10 @@ def create_and_send_otp(db: Session, email: str, purpose: str = "registration") 
     db.refresh(otp_record)
 
     # Dispatch email
-    send_otp_email(normalized_email, code, purpose=purpose)
+    if not send_otp_email(normalized_email, code, purpose=purpose):
+        otp_record.is_used = True
+        db.commit()
+        return code, False
     return code, True
 
 

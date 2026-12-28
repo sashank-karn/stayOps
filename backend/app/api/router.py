@@ -17,7 +17,7 @@ from datetime import date, datetime, timezone
 from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select, and_, desc, func, case
+from sqlalchemy import select, and_, desc, func, case, update
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.db.session import get_db
@@ -84,7 +84,7 @@ from backend.app.schemas.domain import (
     PropertyVisitStatusUpdateRequest,
     PropertyVisitResponse,
 )
-from backend.app.services.email_service import send_email_notification, get_email_history
+from backend.app.services.email_service import send_email_notification, send_lease_confirmation_email, get_email_history
 from backend.app.services.calendar_service import schedule_calendar_event, get_calendar_events
 from backend.app.services.whatsapp_service import (
     send_whatsapp_notification,
@@ -1451,13 +1451,15 @@ def send_email_otp(payload: SendOTPRequest, db: Session = Depends(get_db)):
             detail="An account with this email is already registered and verified. Please sign in instead.",
         )
 
-    code, _ = create_and_send_otp(db, normalized_email, purpose=payload.purpose or "registration")
+    code, delivered = create_and_send_otp(db, normalized_email, purpose=payload.purpose or "registration")
+    if not delivered:
+        raise HTTPException(status_code=503, detail="Unable to send verification email. Please try again later.")
     return {
         "success": True,
         "message": f"A 6-digit verification code has been dispatched to {payload.email}.",
         "email": payload.email,
-        "expires_in_seconds": 600,
-        "dev_otp": code if getattr(settings, "app_debug", False) else None,
+        "expires_in_seconds": 1200,
+        "dev_otp": code if settings.app_env == "development" and settings.app_debug else None,
     }
 
 
@@ -1497,15 +1499,11 @@ def register_user(payload: UserRegisterRequest, response: Response, db: Session 
     if existing:
         raise HTTPException(status_code=400, detail="An account with this email already exists.")
 
-    is_verified = False
-    if payload.otp:
-        valid_otp, msg = verify_otp_code(db, normalized_email, payload.otp, purpose="registration")
-        if not valid_otp:
-            raise HTTPException(status_code=400, detail=f"Email verification failed: {msg}")
-        is_verified = True
-    else:
-        # Backward compatibility with unit test suites / non-interactive calls
-        is_verified = True
+    if not payload.otp:
+        raise HTTPException(status_code=400, detail="Email verification code is required.")
+    valid_otp, msg = verify_otp_code(db, normalized_email, payload.otp, purpose="registration")
+    if not valid_otp:
+        raise HTTPException(status_code=400, detail=f"Email verification failed: {msg}")
 
     allowed_self_roles = {"property_manager", "tenant"}
     assigned_role = payload.role if payload.role in allowed_self_roles else "property_manager"
@@ -1514,9 +1512,10 @@ def register_user(payload: UserRegisterRequest, response: Response, db: Session 
         email=normalized_email,
         hashed_password=hash_password(payload.password),
         full_name=payload.full_name.strip(),
+        phone=payload.phone or "",
         role=assigned_role,
         is_active=True,
-        is_verified=is_verified,
+        is_verified=True,
     )
     db.add(new_user)
     db.commit()
@@ -1604,13 +1603,15 @@ def forgot_password_request(payload: ForgotPasswordRequest, db: Session = Depend
             detail="No account registered with this email address. Please check your spelling or register.",
         )
 
-    code, _ = create_and_send_otp(db, normalized_email, purpose="password_reset")
+    code, delivered = create_and_send_otp(db, normalized_email, purpose="password_reset")
+    if not delivered:
+        raise HTTPException(status_code=503, detail="Unable to send verification email. Please try again later.")
     return {
         "success": True,
         "message": f"A 6-digit password reset verification code has been dispatched to {payload.email}.",
         "email": payload.email,
         "expires_in_seconds": 1200,
-        "dev_otp": code if getattr(settings, "app_debug", False) else None,
+        "dev_otp": code if settings.app_env == "development" and settings.app_debug else None,
     }
 
 
@@ -1822,11 +1823,15 @@ def ensure_tenant_provisioned(db: Session, user: User) -> dict[str, Any]:
     normalized_email = user.email.strip().lower()
     tenant = db.query(Tenant).filter(Tenant.email == normalized_email, Tenant.is_deleted == False).first()
     if not tenant:
-        phone_suffix = "".join([str(random.randint(0, 9)) for _ in range(8)])
-        phone = f"+9198{phone_suffix}"
-        while db.query(Tenant).filter(Tenant.phone == phone).first():
+        phone = (user.phone or "").strip()
+        if phone and db.query(Tenant).filter(Tenant.phone == phone).first():
+            raise HTTPException(status_code=409, detail="Phone number is already associated with another resident.")
+        if not phone:
             phone_suffix = "".join([str(random.randint(0, 9)) for _ in range(8)])
             phone = f"+9198{phone_suffix}"
+            while db.query(Tenant).filter(Tenant.phone == phone).first():
+                phone_suffix = "".join([str(random.randint(0, 9)) for _ in range(8)])
+                phone = f"+9198{phone_suffix}"
         tenant = Tenant(
             full_name=user.full_name,
             email=normalized_email,
@@ -2629,6 +2634,7 @@ class QuickLeaseCreateRequest(BaseModel):
     tenant_name: str
     email: str
     phone: str
+    bed_id: Optional[str] = None
     property_id: Optional[str] = None
     room_number: Optional[str] = None
     bed_label: Optional[str] = None
@@ -2638,29 +2644,48 @@ class QuickLeaseCreateRequest(BaseModel):
 
 
 @router.post("/leases/quick-create")
-def quick_create_lease(payload: QuickLeaseCreateRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def quick_create_lease(payload: QuickLeaseCreateRequest, current_user: User = Depends(require_role(["admin", "property_manager"])), db: Session = Depends(get_db)) -> dict[str, Any]:
     """Production deployment endpoint for Property Managers to onboard tenant and activate lease."""
     normalized_email = payload.email.strip().lower()
+    if not payload.tenant_name.strip() or not normalized_email or not payload.phone.strip():
+        raise HTTPException(status_code=400, detail="Name, email and phone are required.")
+    if payload.rent_amount < 0 or payload.deposit_amount < 0:
+        raise HTTPException(status_code=400, detail="Rent and deposit cannot be negative.")
+    try:
+        s_date = date.fromisoformat(payload.start_date) if payload.start_date else date.today()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid lease start date.")
+    normalized_phone = payload.phone.strip()
 
     # 1. Get or create Tenant
     tenant = db.query(Tenant).filter(Tenant.email == normalized_email, Tenant.is_deleted == False).first()
     if not tenant:
-        phone_conflict = db.query(Tenant).filter(Tenant.phone == payload.phone.strip(), Tenant.is_deleted == False).first()
-        clean_phone = payload.phone.strip() if not phone_conflict else f"{payload.phone.strip()}-{int(time.time() % 1000)}"
+        phone_conflict = db.query(Tenant).filter(Tenant.phone == normalized_phone).first()
+        if phone_conflict:
+            raise HTTPException(status_code=409, detail="Phone number is already associated with another resident.")
         tenant = Tenant(
             full_name=payload.tenant_name.strip(),
             email=normalized_email,
-            phone=clean_phone,
+            phone=normalized_phone,
             status="active",
         )
         db.add(tenant)
         db.flush()
     else:
+        phone_conflict = db.query(Tenant).filter(Tenant.phone == normalized_phone, Tenant.id != tenant.id).first()
+        if phone_conflict:
+            raise HTTPException(status_code=409, detail="Phone number is already associated with another resident.")
+        existing_active = db.query(Lease).filter(Lease.tenant_id == tenant.id, Lease.status == "active", Lease.is_deleted == False).first()
+        if existing_active:
+            raise HTTPException(status_code=409, detail="Resident already has an active lease.")
         tenant.full_name = payload.tenant_name.strip()
+        tenant.phone = normalized_phone
         tenant.status = "active"
 
     # 2. Find matching bed
     bed_query = select(Bed).join(Room, Bed.room_id == Room.id).where(Bed.status == "available", Bed.is_deleted == False)
+    if payload.bed_id:
+        bed_query = bed_query.where(Bed.id == payload.bed_id)
     if payload.property_id:
         bed_query = bed_query.where(Room.property_id == payload.property_id)
     if payload.room_number:
@@ -2669,7 +2694,7 @@ def quick_create_lease(payload: QuickLeaseCreateRequest, db: Session = Depends(g
         bed_query = bed_query.where(Bed.bed_label == payload.bed_label)
 
     target_bed = db.execute(bed_query).scalars().first()
-    if not target_bed and payload.property_id:
+    if not target_bed and not payload.bed_id and payload.property_id and not payload.room_number and not payload.bed_label:
         target_bed = db.execute(
             select(Bed).join(Room, Bed.room_id == Room.id).where(
                 Room.property_id == payload.property_id,
@@ -2678,20 +2703,17 @@ def quick_create_lease(payload: QuickLeaseCreateRequest, db: Session = Depends(g
             )
         ).scalars().first()
 
-    if not target_bed:
+    if not target_bed and not any([payload.bed_id, payload.property_id, payload.room_number, payload.bed_label]):
         target_bed = db.execute(select(Bed).where(Bed.status == "available", Bed.is_deleted == False)).scalars().first()
 
     if not target_bed:
-        raise HTTPException(status_code=400, detail="No available beds found to allocate this lease.")
+        raise HTTPException(status_code=409, detail="Selected bed is unavailable. Refresh and choose another bed.")
 
     # 3. Create Lease
-    today = date.today()
-    s_date = today
-    if payload.start_date:
-        try:
-            s_date = datetime.strptime(payload.start_date, "%Y-%m-%d").date()
-        except Exception:
-            pass
+    claimed = db.execute(update(Bed).where(Bed.id == target_bed.id, Bed.status == "available", Bed.is_deleted == False).values(status="occupied"))
+    if claimed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Selected bed is unavailable. Refresh and choose another bed.")
 
     lease = Lease(
         tenant_id=tenant.id,
@@ -2701,23 +2723,26 @@ def quick_create_lease(payload: QuickLeaseCreateRequest, db: Session = Depends(g
         security_deposit=payload.deposit_amount,
         status="active",
     )
-    target_bed.status = "occupied"
     db.add(lease)
     db.commit()
     db.refresh(lease)
     db.refresh(tenant)
 
-    # 4. Trigger WhatsApp welcome message if configured
+    # The lease remains committed even if the notification provider is unavailable.
+    email_status = "failed"
     try:
-        from backend.app.services.whatsapp_service import send_whatsapp_notification
-        send_whatsapp_notification(
-            recipient_phone=tenant.phone,
-            message=f"Welcome to StayOps, {tenant.full_name}! Your lease agreement has been verified and activated. Monthly rent is ₹{lease.monthly_rent:,.0f}.",
-            template_name="resident_welcome",
-            parameters={"name": tenant.full_name},
+        delivery = send_lease_confirmation_email(
+            to_email=tenant.email,
+            tenant_name=tenant.full_name,
+            start_date=lease.start_date.isoformat(),
+            monthly_rent=lease.monthly_rent,
+            security_deposit=lease.security_deposit,
+            room=target_bed.room.room_number,
+            bed=target_bed.bed_label,
         )
+        email_status = delivery.get("status", "failed")
     except Exception as e:
-        logger.warning("WhatsApp lease welcome message failed: %s", e)
+        logger.warning("Lease confirmation email failed: %s", e)
 
     return {
         "lease_id": lease.id,
@@ -2726,7 +2751,9 @@ def quick_create_lease(payload: QuickLeaseCreateRequest, db: Session = Depends(g
         "bed_id": target_bed.id,
         "monthly_rent": lease.monthly_rent,
         "status": "active",
-        "message": "Lease created and activated in production database.",
+        "message": "Lease created.",
+        "email_status": email_status,
+        "sms_status": "not_configured",
     }
 
 

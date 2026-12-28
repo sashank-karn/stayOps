@@ -49,6 +49,45 @@ def _login_headers(client: TestClient, email: str = "manager@stayops.ai", passwo
 
 
 class TestOperationsAPI:
+    def test_quick_lease_uses_selected_bed_and_requires_manager(self, client_with_db, monkeypatch):
+        client, session = client_with_db
+        from backend.app.models.property import Bed
+        from backend.app.models.tenant import Lease
+        sent = []
+        monkeypatch.setattr('backend.app.api.router.send_lease_confirmation_email', lambda **kwargs: sent.append(kwargs) or {'status': 'sent'})
+        beds = session.query(Bed).filter_by(status='available', is_deleted=False).limit(2).all()
+        assert len(beds) == 2
+        payload = {'tenant_name': 'Test Resident', 'email': 'new-resident@example.test', 'phone': '+919999000123', 'bed_id': beds[1].id, 'rent_amount': 12345, 'deposit_amount': 20000}
+        assert client.post('/api/leases/quick-create', json=payload).status_code == 401
+        headers = _login_headers(client)
+        response = client.post('/api/leases/quick-create', json=payload, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json()['bed_id'] == beds[1].id
+        assert response.json()['email_status'] == 'sent'
+        assert response.json()['sms_status'] == 'not_configured'
+        assert len(sent) == 1 and sent[0]['to_email'] == payload['email']
+        lease = session.get(Lease, response.json()['lease_id'])
+        assert lease.monthly_rent == 12345
+        assert lease.security_deposit == 20000
+        payload.update(tenant_name='Second Resident', email='second@example.test', phone='+919999000124')
+        assert client.post('/api/leases/quick-create', json=payload, headers=headers).status_code == 409
+        assert session.query(Tenant).filter_by(email='second@example.test').first() is None
+        assert len(sent) == 1
+
+    def test_lease_remains_created_if_email_delivery_fails(self, client_with_db, monkeypatch):
+        client, session = client_with_db
+        from backend.app.models.property import Bed
+        monkeypatch.setattr('backend.app.api.router.send_lease_confirmation_email', lambda **kwargs: {'status': 'failed'})
+        bed = session.query(Bed).filter_by(status='available', is_deleted=False).first()
+        response = client.post('/api/leases/quick-create', headers=_login_headers(client), json={
+            'tenant_name': 'Test Resident', 'email': 'new-resident@example.test', 'phone': '+919999000123',
+            'bed_id': bed.id, 'rent_amount': 12345, 'deposit_amount': 20000,
+        })
+        assert response.status_code == 200
+        assert response.json()['email_status'] == 'failed'
+        session.expire_all()
+        assert session.get(Bed, bed.id).status == 'occupied'
+
     def test_dashboard_metrics_endpoint(self, client_with_db):
         client, session = client_with_db
         resp = client.get("/api/dashboard/metrics")

@@ -87,6 +87,14 @@ sequenceDiagram
 
 ## 4. Setup & Running Instructions
 
+### Email and phone verification
+
+Registration requires an email verification code and a phone number. The phone number is collected but is not SMS-verified. SMS delivery is not configured. For local testing, development mode can display an email OTP without delivering a real message. Staging and production require a working email provider and do not return development codes.
+
+For a small personal-Gmail pilot, enable 2-Step Verification and create a Gmail app password if your account supports it. In your untracked `.env`, set `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_USER` to your Gmail address, and `SMTP_PASSWORD` to the app password. Keep `BREVO_API_KEY` and `RESEND_API_KEY` empty when using SMTP. Set `SMTP_FROM_EMAIL` to your Gmail address or leave it empty to use `SMTP_USER`. Never commit these credentials. Outbound SMTP access depends on your host; email can fail if the port is blocked. Gmail imposes sending limits. See [Google app passwords](https://support.google.com/mail/answer/185833) and [Gmail limits](https://support.google.com/mail/answer/22839).
+
+Alternatively configure `RESEND_API_KEY` and a verified sender in `SMTP_FROM_EMAIL`, or configure `BREVO_API_KEY` with a verified sender. When a manager creates a lease, the API reports email provider acceptance or failure separately from the already-saved lease. SMS is reported as not configured. Existing WhatsApp integrations elsewhere in the project have not been replaced by SMS.
+
 ### 1. Backend Environment Setup
 ```bash
 # Activate virtual environment

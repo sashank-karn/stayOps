@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import smtplib
+from html import escape
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -33,21 +34,41 @@ def dispatch_email(
 
     smtp_host = getattr(settings, "smtp_host", None) or getattr(settings, "smtp_server", None)
     smtp_user = getattr(settings, "smtp_user", None) or getattr(settings, "smtp_username", None)
-    smtp_pass = getattr(settings, "smtp_password", None)
+    smtp_pass = getattr(settings, "smtp_password", None) or getattr(settings, "smtp_pass", None)
     smtp_port = int(getattr(settings, "smtp_port", 587))
     sender_from = (
         getattr(settings, "smtp_from", None)
         or getattr(settings, "smtp_from_email", None)
+        or (f"StayOps <{smtp_user}>" if smtp_host and smtp_user else None)
         or getattr(settings, "email_from", None)
         or "StayOps AI <noreply@sashankkarn.com.np>"
     )
     brevo_key = (getattr(settings, "brevo_api_key", None) or "").strip()
+    resend_key = (getattr(settings, "resend_api_key", None) or "").strip()
 
     status = "simulated_dev_mode"
     error = None
 
+    if resend_key:
+        try:
+            import httpx
+            res = httpx.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {resend_key}"},
+                json={"from": sender_from, "to": [to_email], "subject": subject, "html": html_body, "text": text_body},
+                timeout=10.0,
+            )
+            if res.status_code in (200, 201, 202):
+                status = "sent"
+            else:
+                status = "failed"
+                error = f"Email provider rejected the request ({res.status_code})"
+        except Exception:
+            status = "failed"
+            error = "Email provider unavailable"
+
     # 1. Try Brevo HTTP API first (Works on Render/Cloud HTTPS 443)
-    if brevo_key:
+    if brevo_key and not resend_key:
         try:
             import httpx
             sender_name = "StayOps Security"
@@ -77,8 +98,12 @@ def dispatch_email(
                 status = "sent"
                 logger.info("[Email Service] Dispatched live email to %s via Brevo HTTP API (%s)", to_email, subject)
             else:
+                status = "failed"
+                error = f"Email provider rejected the request ({res.status_code})"
                 logger.warning("[Email Service] Brevo API error (%s): %s", res.status_code, res.text)
         except Exception as e:
+            status = "failed"
+            error = "Email provider unavailable"
             logger.warning("[Email Service] Brevo HTTP dispatch failed: %s", e)
 
     # 2. Fallback to standard SMTP if HTTP API wasn't sent
@@ -91,17 +116,20 @@ def dispatch_email(
             msg.attach(MIMEText(text_body, "plain"))
             msg.attach(MIMEText(html_body, "html"))
 
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=8) as server:
-                server.starttls()
+            smtp_class = smtplib.SMTP_SSL if smtp_port == 465 else smtplib.SMTP
+            with smtp_class(smtp_host, smtp_port, timeout=8) as server:
+                if smtp_port != 465:
+                    server.starttls()
                 server.login(smtp_user, smtp_pass)
                 server.sendmail(sender_from, [to_email], msg.as_string())
             status = "sent"
+            error = None
             logger.info("[Email Service] Dispatched live email to %s via SMTP (%s)", to_email, subject)
         except Exception as e:
             status = "failed"
             error = str(e)
             logger.warning("[Email Service] SMTP dispatch failed (%s), logged locally", e)
-    elif status != "sent":
+    elif status == "simulated_dev_mode":
         logger.info("[Email Service: Dev Mode] Email to %s: '%s'", to_email, subject)
 
     audit_entry = {
@@ -133,7 +161,7 @@ def send_email_notification(
     html_body = f"""
     <div style="font-family: Arial, sans-serif; max-width: 500px; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
       <h2 style="color: #1e3a8a; margin-top: 0;">StayOps AI Notification</h2>
-      <p style="white-space: pre-wrap; color: #334155; line-height: 1.5;">{message}</p>
+      <p style="white-space: pre-wrap; color: #334155; line-height: 1.5;">{escape(message)}</p>
     </div>
     """
     return dispatch_email(
@@ -143,6 +171,28 @@ def send_email_notification(
         text_body=message,
         notification_type=notification_type,
     )
+
+
+def send_lease_confirmation_email(to_email: str, tenant_name: str, start_date: str, monthly_rent: float, security_deposit: float, room: str, bed: str) -> Dict[str, Any]:
+    """Send the resident a plain-text and HTML confirmation after a lease is committed."""
+    subject = "Your StayOps lease confirmation"
+    text = (f"Hello {tenant_name},\n\nYour lease has been created.\n"
+            f"Room: {room}\nBed: {bed}\nStart date: {start_date}\n"
+            f"Monthly rent: ₹{monthly_rent:,.2f}\nSecurity deposit: ₹{security_deposit:,.2f}\n\n"
+            "Please contact your property manager if any details need correction.\n\nStayOps")
+    rows = [("Room", room), ("Bed", bed), ("Start date", start_date),
+            ("Monthly rent", f"₹{monthly_rent:,.2f}"), ("Security deposit", f"₹{security_deposit:,.2f}")]
+    details = "".join(f'<tr><td style="padding:8px 0;color:#52635d">{escape(label)}</td><td style="padding:8px 0;text-align:right;font-weight:600">{escape(value)}</td></tr>' for label, value in rows)
+    html = f'''<!doctype html><html><body style="margin:0;background:#f4f6f4;font-family:Arial,sans-serif;color:#17221e;padding:24px 12px">
+      <div style="max-width:560px;margin:auto;background:#fff;border:1px solid #dfe7e2;border-radius:12px;overflow:hidden">
+      <div style="background:#0f5c4d;padding:24px;color:#fff;font-size:20px;font-weight:700">StayOps</div>
+      <div style="padding:28px"><h1 style="font-size:22px;margin:0 0 16px">Your lease is confirmed</h1>
+      <p>Hello {escape(tenant_name)},</p><p>Your property manager has created your lease. Here are the details:</p>
+      <table style="width:100%;border-collapse:collapse">{details}</table>
+      <p style="margin-top:24px;color:#52635d">Please contact your property manager if any details need correction.</p></div>
+      <div style="padding:16px 28px;background:#f4f6f4;color:#52635d;font-size:12px">This is an automated message from StayOps.</div>
+      </div></body></html>'''
+    return dispatch_email(to_email, subject, html, text, notification_type="lease_confirmation")
 
 
 def send_rent_reminder_email(

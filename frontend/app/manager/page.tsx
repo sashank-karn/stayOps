@@ -138,7 +138,7 @@ export default function ManagerHubPage() {
         rms.forEach((rm: any) => {
           (rm.beds || []).forEach((b: any) => {
             if (b.status === "available") {
-              avail.push({ ...b, room_number: rm.room_number, room_type: rm.room_type });
+              avail.push({ ...b, bed_label: b.label, monthly_rent: b.rent, room_number: rm.room_number, room_type: rm.room_type });
             }
           });
         });
@@ -236,15 +236,20 @@ export default function ManagerHubPage() {
       const res = await apiFetch("/api/leases/quick-create", {
         method: "POST",
         body: JSON.stringify({
-          ...newLease,
-          monthly_rent: Number(newLease.monthly_rent),
-          security_deposit: Number(newLease.security_deposit),
+          tenant_name: newLease.full_name,
+          email: newLease.email,
+          phone: newLease.phone,
+          bed_id: newLease.bed_id,
+          rent_amount: Number(newLease.monthly_rent),
+          deposit_amount: Number(newLease.security_deposit),
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Unable to create lease.");
+      if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Please check the lease details and try again.");
       setLeaseModalOpen(false);
-      setActionNotice("Lease created and resident onboarded.");
+      setActionNotice(data.email_status === "sent"
+        ? "Lease created. The email provider accepted the confirmation for delivery. SMS is not configured."
+        : "Lease created, but the confirmation email was not sent. Contact the resident and check email settings. SMS is not configured.");
       setNewLease({ full_name: "", email: "", phone: "", bed_id: "", monthly_rent: 14000, security_deposit: 28000 });
       await loadData();
       if (selectedProp) await loadRoomsForProperty(selectedProp.id);
@@ -914,6 +919,8 @@ export default function ManagerHubPage() {
           <div className="modal-content">
             <h3 style={{ margin: "0 0 14px 0", fontSize: 16, fontWeight: 700 }}>Onboard Resident &amp; Assign Lease</h3>
             <form onSubmit={handleCreateQuickLease} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {errorMsg && <div role="alert" style={{ color: "#b91c1c", fontSize: 13 }}>{errorMsg}</div>}
+              <p style={{ margin: 0, fontSize: 13 }}>Available beds at {selectedProp?.name || "the selected property"}</p>
               <input type="text" required placeholder="Resident full name" value={newLease.full_name} onChange={(e) => setNewLease({ ...newLease, full_name: e.target.value })} />
               <input type="email" required placeholder="Resident email" value={newLease.email} onChange={(e) => setNewLease({ ...newLease, email: e.target.value })} />
               <input type="text" required placeholder="Phone number" value={newLease.phone} onChange={(e) => setNewLease({ ...newLease, phone: e.target.value })} />
@@ -926,8 +933,8 @@ export default function ManagerHubPage() {
                 ))}
               </select>
               <div className="grid-2">
-                <input type="number" required placeholder="Monthly rent" value={newLease.monthly_rent} onChange={(e) => setNewLease({ ...newLease, monthly_rent: Number(e.target.value) })} />
-                <input type="number" required placeholder="Security deposit" value={newLease.security_deposit} onChange={(e) => setNewLease({ ...newLease, security_deposit: Number(e.target.value) })} />
+                <input type="number" required min={0} placeholder="Monthly rent" value={newLease.monthly_rent} onChange={(e) => setNewLease({ ...newLease, monthly_rent: Number(e.target.value) })} />
+                <input type="number" required min={0} placeholder="Security deposit" value={newLease.security_deposit} onChange={(e) => setNewLease({ ...newLease, security_deposit: Number(e.target.value) })} />
               </div>
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
                 <button type="button" onClick={() => setLeaseModalOpen(false)} className="btn-secondary">Cancel</button>

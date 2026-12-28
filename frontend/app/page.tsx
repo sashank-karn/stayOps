@@ -541,6 +541,14 @@ export default function LandingPage() {
         </section>
 
         {/* Section 1: Connected Orchestration Sequence */}
+        <section aria-labelledby="project-overview" style={{ padding: "44px 0", borderBottom: "1px solid #e2dfd7" }}>
+          <h2 id="project-overview" style={{ fontSize: 24, margin: "0 0 16px" }}>The project behind StayOps</h2>
+          <div className="showcase-grid">
+            <div><h3>The problem</h3><p>Co-living teams coordinate residents, vacancies, rent and maintenance across many separate tasks.</p></div>
+            <div><h3>The approach</h3><p>Specialized agents share operational context and present actions for human review when approval is required.</p></div>
+            <div><h3>Explore the work</h3><p>Review the architecture, setup and demonstration workflow in the project repository.</p><a href="https://github.com/sashank-karn/stayOps" target="_blank" rel="noopener noreferrer">View source and documentation →</a></div>
+          </div>
+        </section>
         <section id="orchestration" style={{ padding: "44px 0", borderBottom: "1px solid #e2dfd7" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", flexWrap: "wrap", gap: 16, marginBottom: 24 }}>
             <div>
@@ -766,6 +774,11 @@ export default function LandingPage() {
       </main>
 
       <style jsx>{`
+        .showcase-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; color: #52504a; line-height: 1.6; font-size: 14px; }
+        .showcase-grid h3 { color: #161615; font-size: 15px; margin: 0 0 8px; }
+        .showcase-grid p { margin: 0 0 12px; }
+        .showcase-grid a { color: #0f5c4d; font-weight: 600; }
+        @media (max-width: 700px) { .showcase-grid { grid-template-columns: 1fr; } }
         @media (max-width: 920px) {
           .hero-split,
           .roster-split {

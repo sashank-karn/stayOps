@@ -428,8 +428,17 @@ class UserRegisterRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=255)
     password: str = Field(..., min_length=6, max_length=128)
     full_name: str = Field(..., min_length=2, max_length=255)
+    phone: str = Field(..., min_length=7, max_length=25)
     role: Optional[str] = "property_manager"  # admin, property_manager, tenant
     otp: Optional[str] = None
+
+    @field_validator("phone", mode="before")
+    @classmethod
+    def check_phone(cls, v: str) -> str:
+        phone = validate_phone_str(v)
+        if not phone:
+            raise ValueError("Phone number is required.")
+        return phone
 
     @field_validator("email", mode="before")
     @classmethod

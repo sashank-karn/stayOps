@@ -27,6 +27,31 @@ from agents.orchestrator.agent import OrchestratorAgent
 from backend.app.models.tenant import Tenant
 
 
+def test_lease_confirmation_escapes_recipient_details(monkeypatch):
+    from backend.app.services import email_service
+    captured = {}
+    def fake_dispatch(to_email, subject, html_body, text_body, notification_type):
+        captured.update(html=html_body, text=text_body, notification_type=notification_type)
+        return {'status': 'sent'}
+    monkeypatch.setattr(email_service, 'dispatch_email', fake_dispatch)
+    email_service.send_lease_confirmation_email('resident@example.test', '<script>alert(1)</script>', '2026-12-28', 12000, 24000, '101', 'A')
+    assert '<script>' not in captured['html']
+    assert '&lt;script&gt;' in captured['html']
+    assert 'Room: 101' in captured['text']
+    assert captured['notification_type'] == 'lease_confirmation'
+
+
+def test_email_provider_rejection_is_not_reported_as_simulated(monkeypatch):
+    import httpx
+    from backend.app.services import email_service
+    monkeypatch.setattr(email_service.settings, 'resend_api_key', 'test-key')
+    monkeypatch.setattr(email_service.settings, 'brevo_api_key', '')
+    monkeypatch.setattr(email_service.settings, 'smtp_host', '')
+    monkeypatch.setattr(httpx, 'post', lambda *args, **kwargs: httpx.Response(403))
+    result = email_service.send_email_notification('recipient@example.test', 'Test', 'Hello')
+    assert result['status'] == 'failed'
+
+
 def test_email_service_notifications():
     """Verify email notifications dispatch in dev mode and record audit history."""
     res = send_email_notification(
