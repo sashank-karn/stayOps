@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     # ---- Email Services (HTTP API & SMTP) ----
     brevo_api_key: str = ""
     resend_api_key: str = ""
-    email_from: str = "StayOps Security <noreply@sashankkarn.com.np>"
+    email_from: str = "StayOps Security <noreply-stayops@sashankkarn.com.np>"
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_user: str = ""

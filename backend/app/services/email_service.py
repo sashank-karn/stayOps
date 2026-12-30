@@ -41,7 +41,7 @@ def dispatch_email(
         or getattr(settings, "smtp_from_email", None)
         or (f"StayOps <{smtp_user}>" if smtp_host and smtp_user else None)
         or getattr(settings, "email_from", None)
-        or "StayOps AI <noreply@sashankkarn.com.np>"
+        or "StayOps AI <noreply-stayops@sashankkarn.com.np>"
     )
     brevo_key = (getattr(settings, "brevo_api_key", None) or "").strip()
     resend_key = (getattr(settings, "resend_api_key", None) or "").strip()

@@ -77,7 +77,7 @@ def send_otp_email(email: str, otp_code: str, purpose: str = "registration") -> 
 
     # 1. Try modern HTTP REST APIs first (HTTPS Port 443 — works behind all firewalls)
     sent_via_http = False
-    from_email = (getattr(settings, "smtp_from_email", None) or getattr(settings, "email_from", None) or "noreply@sashankkarn.com.np").strip()
+    from_email = (getattr(settings, "smtp_from_email", None) or getattr(settings, "email_from", None) or "noreply-stayops@sashankkarn.com.np").strip()
     
     # Check for Brevo HTTP API key (starts with xkeysib-)
     brevo_key = (getattr(settings, "brevo_api_key", None) or "").strip()
